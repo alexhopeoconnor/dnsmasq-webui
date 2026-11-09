@@ -11,6 +11,14 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Local overrides remain usable during development but never ship. -->
+    <Content Update="**/appsettings.Local.json;**/appsettings.local.json;**/appsettings.Overrides.json;**/appsettings.*.local.json"
+             CopyToPublishDirectory="Never" />
+    <None Update="**/appsettings.Local.json;**/appsettings.local.json;**/appsettings.Overrides.json;**/appsettings.*.local.json"
+          CopyToPublishDirectory="Never" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.2" />
     <PackageReference Include="Superpower" Version="3.1.0" />
   </ItemGroup>
