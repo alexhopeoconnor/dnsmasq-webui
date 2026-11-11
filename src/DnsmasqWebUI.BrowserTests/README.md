@@ -1,0 +1,97 @@
+# Browser acceptance tests
+
+This is a standalone Playwright/xUnit project. It is deliberately **not** in
+`DnsmasqWebUI.sln`, so ordinary `dotnet test DnsmasqWebUI.sln` neither restores
+a browser package nor starts Docker.
+
+Run the complete direct and proxy acceptance workflow with:
+
+```sh
+./scripts/run-browser-tests.sh
+```
+
+The runner creates a new `/tmp/dnsmasq-webui-smoke.*` mount and uniquely named
+Compose project through `smoke-test-harness.sh`, uses an ephemeral loopback app
+port, runs the browser suite, records artifacts, and removes only that validated
+temporary mount/project/network. Its fixed default is dnsmasq `2.93` under an
+application umask of `0077`.
+
+It explicitly refuses `TESTDATA_MOUNT`; the ordinary `testdata-mount` and
+ordinary Compose project are never valid browser-test targets. Use `--keep` to
+retain the isolated fixture for diagnosis; the runner prints the exact project,
+mount, and rendered Compose file needed to inspect or remove it manually.
+
+```sh
+./scripts/run-browser-tests.sh --keep --dnsmasq-version 2.93
+```
+
+The runner restores the standalone project in locked mode, builds it, installs
+Chromium by invoking the generated Playwright assembly through `dotnet exec`, and runs it. Use
+`--skip-browser-install` only when Chromium is already installed for Playwright.
+It requires Docker, curl, jq, awk, sed, and the pinned .NET SDK.
+
+## What the runner proves
+
+The suite uses accessible roles, labels, titles, and names wherever the UI
+provides them. It runs both of these targets against the same disposable DNS
+fixture:
+
+- Direct loopback application URL.
+- Authenticated Nginx proxy at `/dns/`, with `Application__PathBase=/dns` set
+  before the application starts. The proxy strips `/dns` before forwarding,
+  while the application emits `/dns` URLs for assets, navigation, downloads, and
+  the Blazor circuit. Playwright sends the fixture's HTTP Basic credentials via
+  `HttpCredentials`, not by bypassing authentication.
+
+The workflows cover managed Hosts create/edit/delete with real DNS queries;
+managed `host-record` configuration save/restart with real DNS queries; MX
+defaults; a cross-page DNS + DHCP + Hosts staged save; stale draft rejection
+after a true external file edit and refresh; a forced apply failure whose
+automatic rollback restores the previous live DNS answer; advanced-record
+selection; navigation-loss warning; and proxy path-base/download URL behavior.
+
+The runner derives its positive and negative DNS checks from the isolated
+Compose project's `dhcp-client-dns-a` container. It also passes scoped external
+edit, post-apply, and log collection commands to the test process; none of
+those commands can refer to the ordinary mount.
+
+The standard proxy run supplies a bounded, one-shot Retry control. It creates a
+marker inside the isolated `/data` mount and briefly faults the proxy's public
+status route. The application consumes the marker only when both
+`ASPNETCORE_ENVIRONMENT=Testing` and the explicit marker-path setting are
+present, then throws before status composition. The marker is atomically
+consumed, so Retry exercises a real failure followed by recovery. The direct
+run deliberately skips this scenario because it does not need a proxy fault
+fixture.
+
+## Optional test settings
+
+The test host is normally configured by `run-browser-tests.sh`. These variables
+are useful for a bespoke disposable fixture or for narrowing an investigation:
+
+| Variable | Purpose |
+| --- | --- |
+| `DNSMASQ_WEBUI_BROWSER_ENABLED` | Must be `true` to run directly; otherwise every scenario is skipped. |
+| `DNSMASQ_WEBUI_BROWSER_ISOLATED_TARGET` | Must be `true` to acknowledge a disposable target. |
+| `DNSMASQ_WEBUI_BROWSER_URL` | Explicit direct or proxy target URL. |
+| `DNSMASQ_WEBUI_BROWSER_HTTP_USERNAME` / `DNSMASQ_WEBUI_BROWSER_HTTP_PASSWORD` | Paired Basic-auth credentials passed to Playwright. |
+| `DNSMASQ_WEBUI_BROWSER_STORAGE_STATE` | Optional Playwright storage-state JSON for another authenticated proxy style. |
+| `DNSMASQ_WEBUI_BROWSER_EXPECTED_PATH_BASE` | Public prefix such as `/dns`, enabling path-base assertions. |
+| `DNSMASQ_WEBUI_BROWSER_DNS_COMMAND` / `DNSMASQ_WEBUI_BROWSER_DNS_ABSENT_COMMAND` | Shell probes with safely quoted `{name}` and `{address}` substitutions. |
+| `DNSMASQ_WEBUI_BROWSER_EXTERNAL_EDIT_COMMAND` | Disposable-file edit used by the stale-draft conflict test. |
+| `DNSMASQ_WEBUI_BROWSER_APPLY_FAILURE_COMMAND` | Arms one isolated post-write restart failure for rollback coverage. |
+| `DNSMASQ_WEBUI_BROWSER_CONFIG_APPLY_COMMAND` | Independent post-save/restart probe. |
+| `DNSMASQ_WEBUI_BROWSER_LOG_COMMAND` | Captures fixture logs beside failure artifacts. |
+| `DNSMASQ_WEBUI_BROWSER_FAULT_COMMAND` | Arms a deterministic one-shot server-side failure for Retry coverage. |
+| `DNSMASQ_WEBUI_BROWSER_TIMEOUT_SECONDS` | Browser/control-command timeout, default `30`. |
+
+When explicitly enabled, an unavailable browser or target is a failure—not a
+quiet skip—so a broken CI fixture cannot look green.
+
+## Failure artifacts
+
+The runner writes its smoke/proxy logs, TRX files, Compose status, and managed
+file metadata beneath `artifacts/browser/`. Failed browser scenarios add a
+Playwright trace, screenshot, HTML, console output, URL, JSON metadata, and
+the scoped harness log command output. The CI browser job uploads this entire
+directory even when the test fails.

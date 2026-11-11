@@ -12,38 +12,34 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECT="$REPO_ROOT/src/DnsmasqWebUI/DnsmasqWebUI.csproj"
 
-# Portable RIDs (built in CI). Ubuntu RIDs for local builds only (CI does not build these;
-# use when .NET from distro repo so the binary runs on this machine without TypeLoadException).
-VALID_RIDS="linux-x64 linux-arm64 linux-arm linux-musl-x64 linux-musl-arm64 ubuntu.24.04-x64 ubuntu.24.04-arm64 ubuntu.22.04-x64 ubuntu.22.04-arm64"
+# .NET 10 uses portable RIDs, including on Ubuntu.
+VALID_RIDS="linux-x64 linux-arm64 linux-musl-x64 linux-musl-arm64"
 TRIM=false
 CLEAN=true
 RID=""
 AUTO_RID=false
+TRIM_LOCK_DIR=""
+trap '[ -z "$TRIM_LOCK_DIR" ] || rm -rf "$TRIM_LOCK_DIR"' 0
+trap 'exit 1' HUP INT TERM
 
-# Detect architecture: x86_64/amd64 -> x64, aarch64 -> arm64, armv7l/armhf -> arm
+# Detect architecture: x86_64/amd64 -> x64, aarch64 -> arm64. 32-bit ARM is
+# detected explicitly so it receives a clear unsupported-platform error.
 detect_arch() {
   case "$(uname -m)" in
     x86_64|amd64) echo "x64" ;;
     aarch64|arm64) echo "arm64" ;;
-    armv7l|armhf) echo "arm" ;;
+    armv7l|armhf) echo "arm32" ;;
     *) echo "x64" ;;
   esac
 }
 
-# Pick RID from OS and arch. We only add explicit distro RIDs where we've seen
-# TypeLoadException with portable linux-x64 (Ubuntu when .NET from distro). Alpine
-# uses musl. Other distros (Debian, Fedora, etc.) fall through to linux-x64/linux-arm64.
+# Alpine uses musl. Other Linux distributions use portable glibc RIDs.
 default_rid() {
   local arch
   arch="$(detect_arch)"
   if [ -f /etc/os-release ]; then
     . /etc/os-release
     case "${ID:-}" in
-      ubuntu)
-        case "${VERSION_ID:-}" in
-          24.04) echo "ubuntu.24.04-$arch"; return ;;
-          22.04) echo "ubuntu.22.04-$arch"; return ;;
-        esac ;;
       alpine)
         case "$arch" in
           x64) echo "linux-musl-x64"; return ;;
@@ -54,13 +50,24 @@ default_rid() {
   fi
   case "$arch" in
     arm64) echo "linux-arm64" ;;
-    arm) echo "linux-arm" ;;
+    arm32)
+      echo "Error: 32-bit ARM is not a supported release RID. Use a 64-bit OS/image (linux-arm64)." >&2
+      return 1
+      ;;
     *) echo "linux-x64" ;;
   esac
 }
 
 # Optional version override (e.g. v0.0.4 from CI tag). When set, passed to dotnet publish for assembly metadata.
 VERSION_OVERRIDE=""
+
+run_dotnet_with_version() {
+  if [ -n "$VERSION_OVERRIDE" ]; then
+    "$@" "-p:Version=$VERSION_OVERRIDE" "-p:InformationalVersion=$VERSION_OVERRIDE"
+  else
+    "$@"
+  fi
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -80,13 +87,9 @@ while [ $# -gt 0 ]; do
       echo "  Generic (glibc):"
       echo "    linux-x64       Most servers/desktops (Debian, Fedora, etc.)"
       echo "    linux-arm64     Raspberry Pi 4/5, aarch64"
-      echo "    linux-arm       32-bit ARM (older Pi)"
       echo "  Alpine (musl):"
       echo "    linux-musl-x64  Alpine amd64"
       echo "    linux-musl-arm64 Alpine aarch64"
-      echo "  Ubuntu (local builds only; not in CI releases; use if prebuilt linux-x64 fails):"
-      echo "    ubuntu.24.04-x64   ubuntu.24.04-arm64"
-      echo "    ubuntu.22.04-x64   ubuntu.22.04-arm64"
       echo ""
       echo "Output: src/DnsmasqWebUI/bin/Release/net10.0/<RID>/publish/"
       echo ""
@@ -131,12 +134,12 @@ if [ $# -gt 0 ]; then
 fi
 
 if [ -z "$RID" ]; then
-  RID="$(default_rid)"
+  RID="$(default_rid)" || exit 1
   AUTO_RID=true
 fi
 
 case "$RID" in
-  linux-x64|linux-arm64|linux-arm|linux-musl-x64|linux-musl-arm64|ubuntu.24.04-x64|ubuntu.24.04-arm64|ubuntu.22.04-x64|ubuntu.22.04-arm64) ;;
+  linux-x64|linux-arm64|linux-musl-x64|linux-musl-arm64) ;;
   *)
     echo "Unknown RID: $RID" >&2
     echo "Supported: $VALID_RIDS" >&2
@@ -155,33 +158,54 @@ if [ "$CLEAN" = true ]; then
   dotnet clean "$PROJECT" -c Release -nologo -v q
 fi
 
-VERSION_ARGS=""
 if [ -n "$VERSION_OVERRIDE" ]; then
   # Strip leading 'v' (e.g. v0.0.4 -> 0.0.4) for assembly metadata
   VER="${VERSION_OVERRIDE#v}"
-  VERSION_ARGS="-p:Version=$VER -p:InformationalVersion=$VER"
+  case "$VER" in
+    ''|*[!0-9A-Za-z.+-]*)
+      echo "Error: VERSION may contain only letters, digits, '.', '+', or '-'." >&2
+      exit 1
+      ;;
+  esac
+  VERSION_OVERRIDE="$VER"
   echo "Using version: $VER (from $VERSION_OVERRIDE)"
+fi
+
+# Release builds restore only from the checked-in graph. Opt-in trimming adds
+# the SDK's linker dependencies, so evaluate that experimental graph in a
+# temporary lock file and never rewrite the normal checked-in lock.
+if [ "$TRIM" = true ]; then
+  TRIM_LOCK_DIR=$(mktemp -d)
+  cp "$REPO_ROOT/src/DnsmasqWebUI/packages.lock.json" "$TRIM_LOCK_DIR/packages.lock.json"
+  echo "Trimming is experimental: restoring a separate temporary linker dependency graph."
+  run_dotnet_with_version dotnet restore "$PROJECT" -p:SelfContained=true -p:PublishTrimmed=true \
+    -p:NuGetLockFilePath="$TRIM_LOCK_DIR/packages.lock.json" --force-evaluate --use-lock-file
+else
+  run_dotnet_with_version dotnet restore "$PROJECT" -p:SelfContained=true --locked-mode
 fi
 
 if [ "$TRIM" = true ]; then
   echo "Publishing self-contained (trimmed, folder) for $RID..."
-  dotnet publish "$PROJECT" \
+  run_dotnet_with_version dotnet publish "$PROJECT" \
     -c Release \
     -r "$RID" \
     --self-contained true \
+    --no-restore \
     -p:PublishTrimmed=true \
-    $VERSION_ARGS
+    -p:NuGetLockFilePath="$TRIM_LOCK_DIR/packages.lock.json"
 else
   echo "Publishing self-contained (no trim, folder) for $RID..."
-  dotnet publish "$PROJECT" \
+  run_dotnet_with_version dotnet publish "$PROJECT" \
     -c Release \
     -r "$RID" \
     --self-contained true \
-    $VERSION_ARGS
+    --no-restore
 fi
 
 OUT_DIR="$REPO_ROOT/src/DnsmasqWebUI/bin/Release/net10.0/$RID/publish"
 echo ""
+# Advertise the side-effect-free runtime probe to the staged installer.
+printf '%s\n' 'dnsmasq-webui --version v1' > "$OUT_DIR/installer-preflight"
 echo "Done. Output: $OUT_DIR"
 echo "Run on this host:    $OUT_DIR/DnsmasqWebUI"
 echo "Copy to another:    rsync -av $OUT_DIR/ user@host:/opt/dnsmasq-webui/"

@@ -89,6 +89,34 @@ public class DnsmasqConfIncludeParserIncludeTests
     }
 
     [Fact]
+    public void GetIncludedPaths_ConfDir_DoesNotDiscoverPrivateBackupSubdirectory()
+    {
+        var baseDir = Path.Combine(Path.GetTempPath(), "dnsmasq-private-backups-" + Guid.NewGuid().ToString("N"));
+        var confDir = Path.Combine(baseDir, "dnsmasq.d");
+        var backupDir = Path.Combine(confDir, ".dnsmasq-webui-backups");
+        Directory.CreateDirectory(backupDir);
+        try
+        {
+            var managed = Path.Combine(confDir, "zz-dnsmasq-webui.conf");
+            var backup = Path.Combine(backupDir, "old-managed.conf.snapshot");
+            File.WriteAllText(managed, "port=53\n");
+            File.WriteAllText(backup, "port=5353\n");
+            var main = Path.Combine(baseDir, "dnsmasq.conf");
+            File.WriteAllText(main, "conf-dir=dnsmasq.d\n");
+
+            var paths = DnsmasqConfIncludeParser.GetIncludedPaths(main);
+
+            Assert.Contains(Path.GetFullPath(managed), paths);
+            Assert.DoesNotContain(Path.GetFullPath(backup), paths);
+            Assert.DoesNotContain(paths, path => path.Contains(".dnsmasq-webui-backups", StringComparison.Ordinal));
+        }
+        finally
+        {
+            Directory.Delete(baseDir, recursive: true);
+        }
+    }
+
+    [Fact]
     public void GetFirstConfDir_NoConfDir_ReturnsNull()
     {
         var dir = Path.Combine(Path.GetTempPath(), "dnsmasq-noconfdir-" + Guid.NewGuid().ToString("N"));

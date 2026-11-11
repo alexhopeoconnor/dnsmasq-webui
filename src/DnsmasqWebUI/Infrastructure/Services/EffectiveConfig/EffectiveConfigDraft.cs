@@ -88,10 +88,16 @@ public sealed class EffectiveConfigDraft : IEffectiveConfigDraft
 
     public void TrackCommit(EffectiveConfigEditCommittedArgs args)
     {
+        var existing = _pending.OfType<PendingOptionChange>().FirstOrDefault(c =>
+            c.SectionId == args.SectionId && c.OptionName == args.OptionName);
+        // Refreshing a page must not turn an intervening disk edit into the draft's baseline.
+        // A null baseline is meaningful (the option was absent when editing started).
+        var original = existing is null ? args.OldValue : existing.OldValue;
         _pending.RemoveAll(c => c is PendingOptionChange o && o.SectionId == args.SectionId && o.OptionName == args.OptionName);
-        if (!ValuesEqual(args.OldValue, args.NewValue))
+        if (!ValuesEqual(original, args.NewValue))
             _pending.Add(new PendingOptionChange(
-                args.SectionId, args.OptionName, args.OldValue, args.NewValue, args.CurrentSourceFilePath));
+                args.SectionId, args.OptionName, SnapshotValue(original), SnapshotValue(args.NewValue),
+                existing is null ? args.CurrentSourceFilePath : existing.CurrentSourceFilePath));
         NotifyChanged();
     }
 
@@ -107,8 +113,18 @@ public sealed class EffectiveConfigDraft : IEffectiveConfigDraft
         IReadOnlyList<HostEntry> draft,
         string managedHostsFilePath)
     {
+        var existing = ManagedHostsDraft;
+        if (existing is not null && !string.Equals(
+                existing.ManagedHostsFilePath, managedHostsFilePath, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                "The managed hosts destination changed. Discard the existing hosts draft before editing the new destination.");
+        }
+
+        var original = existing is null ? baseline : existing.OldEntries;
+        var pending = new PendingManagedHostsChange(
+            SnapshotHosts(original), SnapshotHosts(draft), managedHostsFilePath);
         _pending.RemoveAll(c => c is PendingManagedHostsChange);
-        var pending = new PendingManagedHostsChange(baseline, draft, managedHostsFilePath);
         if (pending.HasChanges)
             _pending.Add(pending);
         NotifyChanged();
@@ -137,6 +153,22 @@ public sealed class EffectiveConfigDraft : IEffectiveConfigDraft
     }
 
     private static IReadOnlyList<string>? AsStringList(object? value) => value as IReadOnlyList<string>;
+
+    private static object? SnapshotValue(object? value) =>
+        value is IReadOnlyList<string> values ? values.ToArray() : value;
+
+    private static IReadOnlyList<HostEntry> SnapshotHosts(IReadOnlyList<HostEntry> entries) =>
+        entries.Select(entry => new HostEntry
+        {
+            Id = entry.Id,
+            LineNumber = entry.LineNumber,
+            Address = entry.Address,
+            Names = entry.Names?.ToList() ?? [],
+            RawLine = entry.RawLine,
+            IsComment = entry.IsComment,
+            IsPassthrough = entry.IsPassthrough,
+            InlineComment = entry.InlineComment
+        }).ToArray();
 
     private static bool ValuesEqual(object? oldValue, object? newValue)
     {

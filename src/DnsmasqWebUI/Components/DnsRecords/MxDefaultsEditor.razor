@@ -1,0 +1,131 @@
+@using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig.Metadata
+@inject IEffectiveConfigPageEditor PageEditor
+
+<section class="page-section">
+    <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
+        <h2 class="page-section-title mb-0">MX defaults</h2>
+        <SectionHelpButton HelpText="@HelpText" />
+    </div>
+    <p class="text-muted small">
+        Quick access to <code>mx-target</code>, <code>localmx</code>, and <code>selfmx</code>. These also appear in <strong>Effective configuration</strong>; use either surface.
+        They affect how <code>mx-host</code> and local mail exchanger behaviour work.
+    </p>
+    <LocalUnsavedInputBoundary Active="@_dirty" ResetKey="@_resetKey">
+        <div class="row g-2 align-items-end dns-mx-defaults">
+            <div class="col-md-4">
+                <label class="form-label small mb-0" for="mx-target-input">mx-target</label>
+                <input id="mx-target-input" class="form-control form-control-sm" @bind="_target" @bind:event="oninput" @bind:after="MarkDirty" disabled="@_targetReadOnly" title="@_targetTitle" />
+            </div>
+            <div class="col-md-2 form-check">
+                <input id="localmx-check" type="checkbox" class="form-check-input" @bind="_localMx" @bind:after="MarkDirty" disabled="@_localMxReadOnly" />
+                <label class="form-check-label small" for="localmx-check">localmx</label>
+            </div>
+            <div class="col-md-2 form-check">
+                <input id="selfmx-check" type="checkbox" class="form-check-input" @bind="_selfMx" @bind:after="MarkDirty" disabled="@_selfMxReadOnly" />
+                <label class="form-check-label small" for="selfmx-check">selfmx</label>
+            </div>
+            <div class="col-md-3">
+                <button type="button" class="btn btn-sm btn-primary" @onclick="ApplyAsync" disabled="@_allReadOnly">Apply MX defaults</button>
+                @if (_dirty)
+                {
+                    <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="Reset">Reset MX inputs</button>
+                }
+            </div>
+        </div>
+    </LocalUnsavedInputBoundary>
+    @if (_error != null)
+    {
+        <p class="text-danger small mt-2 mb-0">@_error</p>
+    }
+</section>
+
+@code {
+    private const string HelpText =
+        "mx-target sets the default mail exchanger host for local MX records. localmx and selfmx adjust how dnsmasq generates MX when you use mx-host or local mail routing. "
+        + "You can change these in Effective configuration as well; both views edit the same options.";
+
+    [Parameter, EditorRequired] public DnsmasqServiceStatus Status { get; set; } = default!;
+
+    private string _target = "";
+    private bool _localMx;
+    private bool _selfMx;
+    private bool _targetReadOnly = true;
+    private bool _localMxReadOnly = true;
+    private bool _selfMxReadOnly = true;
+    private bool _allReadOnly = true;
+    private string? _targetTitle;
+    private string? _error;
+    private bool _dirty;
+    private int _resetKey;
+
+    protected override void OnParametersSet()
+    {
+        UpdateEditability();
+        if (!_dirty)
+            SyncFromEffectiveValues();
+    }
+
+    private EffectiveConfigFieldRef Field(string optionName) =>
+        PageEditor.Field(EffectiveConfigSections.SectionDnsRecords, optionName);
+
+    private void UpdateEditability()
+    {
+        var sources = Status.EffectiveConfigSources;
+        _targetReadOnly = !EffectiveConfigManagedOverridePolicy.CanEditFromUi(
+            DnsmasqConfKeys.MxTarget, false, sources?.MxTarget);
+        _localMxReadOnly = !EffectiveConfigManagedOverridePolicy.CanEditFromUi(
+            DnsmasqConfKeys.Localmx, false, sources?.Localmx);
+        _selfMxReadOnly = !EffectiveConfigManagedOverridePolicy.CanEditFromUi(
+            DnsmasqConfKeys.Selfmx, false, sources?.Selfmx);
+        _allReadOnly = _targetReadOnly && _localMxReadOnly && _selfMxReadOnly;
+        _targetTitle = EffectiveConfigManagedOverridePolicy.GetSourceStateTooltip(
+            DnsmasqConfKeys.MxTarget, false, sources?.MxTarget);
+    }
+
+    private void SyncFromEffectiveValues()
+    {
+        _target = PageEditor.GetEffectiveValue(Status, Field(DnsmasqConfKeys.MxTarget)) as string ?? "";
+        _localMx = PageEditor.GetEffectiveValue(Status, Field(DnsmasqConfKeys.Localmx)) is bool localMx && localMx;
+        _selfMx = PageEditor.GetEffectiveValue(Status, Field(DnsmasqConfKeys.Selfmx)) is bool selfMx && selfMx;
+    }
+
+    private void MarkDirty() => _dirty = true;
+
+    private void Reset()
+    {
+        _dirty = false;
+        _error = null;
+        _resetKey++;
+        SyncFromEffectiveValues();
+    }
+
+    private Task ApplyAsync()
+    {
+        _error = null;
+        if (_allReadOnly)
+            return Task.CompletedTask;
+
+        try
+        {
+            // Snapshot every form value before publishing a session update. The first update can
+            // synchronously rerender this component through the shared draft session.
+            var changes = new List<(EffectiveConfigFieldRef Field, object? Value)>();
+            if (!_targetReadOnly)
+                changes.Add((Field(DnsmasqConfKeys.MxTarget),
+                    string.IsNullOrWhiteSpace(_target) ? null : _target.Trim()));
+            if (!_localMxReadOnly)
+                changes.Add((Field(DnsmasqConfKeys.Localmx), _localMx));
+            if (!_selfMxReadOnly)
+                changes.Add((Field(DnsmasqConfKeys.Selfmx), _selfMx));
+
+            PageEditor.SetSingleValues(Status, changes);
+            Reset();
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+
+        return Task.CompletedTask;
+    }
+}

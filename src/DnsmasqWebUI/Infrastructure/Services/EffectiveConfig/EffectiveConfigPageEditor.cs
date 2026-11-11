@@ -58,19 +58,33 @@ public sealed class EffectiveConfigPageEditor : IEffectiveConfigPageEditor
     }
 
     public void SetSingleValue(DnsmasqServiceStatus status, EffectiveConfigFieldRef field, object? newValue)
-    {
-        EnsureEditMode();
-        var descriptor = ResolveDescriptor(status, field);
-        if (descriptor == null) return;
+        => SetSingleValues(status, [(field, newValue)]);
 
-        var pending = GetPendingOptionChange(field);
-        var baseValue = descriptor.IsMultiValue
-            ? (object?)(descriptor.GetItems()?.Select(i => i.Value).ToList() ?? new List<string>())
-            : descriptor.GetValue();
-        var oldValue = pending?.OldValue ?? baseValue;
-        var source = descriptor.GetSource() ?? descriptor.GetItems()?.FirstOrDefault()?.Source;
-        _session.Draft.TrackCommit(new EffectiveConfigEditCommittedArgs(
-            field.SectionId, field.OptionName, oldValue, newValue, source?.FilePath));
+    public void SetSingleValues(DnsmasqServiceStatus status,
+        IReadOnlyList<(EffectiveConfigFieldRef Field, object? Value)> changes)
+    {
+        // Resolve and capture before entering edit mode, which also raises session events.
+        var commits = new List<EffectiveConfigEditCommittedArgs>(changes.Count);
+        foreach (var (field, newValue) in changes)
+        {
+            var descriptor = ResolveDescriptor(status, field);
+            if (descriptor == null) continue;
+
+            var pending = GetPendingOptionChange(field);
+            var baseValue = descriptor.IsMultiValue
+                ? (object?)(descriptor.GetItems()?.Select(i => i.Value).ToList() ?? new List<string>())
+                : descriptor.GetValue();
+            var oldValue = pending is null ? baseValue : pending.OldValue;
+            var source = descriptor.GetSource() ?? descriptor.GetItems()?.FirstOrDefault()?.Source;
+            commits.Add(new EffectiveConfigEditCommittedArgs(
+                field.SectionId, field.OptionName, oldValue, newValue, source?.FilePath));
+        }
+
+        if (commits.Count == 0) return;
+        using var update = _session.BeginUpdate();
+        EnsureEditMode();
+        foreach (var commit in commits)
+            _session.Draft.TrackCommit(commit);
         _session.Ui.DeactivateField();
         RefreshCrossOptionIssues(status);
     }

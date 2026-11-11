@@ -1,5 +1,4 @@
 @page "/"
-@rendermode InteractiveServer
 @namespace DnsmasqWebUI.Components.Pages
 @inject IStatusClient StatusClient
 @inject IConfigSetClient ConfigSetClient
@@ -13,17 +12,27 @@
 
 <PageTitle>Dnsmasq | @AppTitle</PageTitle>
 
-@if (_loading)
+@if (_loading && _status == null)
 {
     <p class="text-muted"><em>Loading…</em></p>
 }
-else if (_error != null)
+else if (_status == null && _loadError != null)
 {
-    <div class="alert alert-danger">@_error</div>
+    <div class="alert alert-danger" role="alert">
+        @_loadError
+        <button type="button" class="btn btn-sm btn-outline-danger ms-2" @onclick="RetryStatusAsync" disabled="@_refreshing">Retry</button>
+    </div>
 }
 else if (_status != null)
 {
     <section class="page-section">
+        @if (_loadError != null)
+        {
+            <div class="alert alert-warning" role="status">
+                @_loadError
+                <button type="button" class="btn btn-sm btn-outline-warning ms-2" @onclick="RetryStatusAsync" disabled="@_refreshing">Retry</button>
+            </div>
+        }
         @if (!string.IsNullOrWhiteSpace(_status.DnsmasqVersion) || !string.IsNullOrWhiteSpace(_status.DnsmasqVersionError))
         {
             <p class="text-muted small mb-1 text-end">
@@ -82,11 +91,13 @@ else if (_status != null)
 
     private DnsmasqServiceStatus? _status;
     private DnsmasqConfigSet? _configSet;
-    private string? _error;
+    private string? _loadError;
     private bool _loading = true;
     private bool _reloading;
     private bool _refreshing;
-    private readonly CancellationTokenSource _cts = new();
+    private readonly CancellationTokenSource _disposeCts = new();
+    private CancellationTokenSource? _activeLoadCts;
+    private bool _disposed;
 
     protected override void OnInitialized()
     {
@@ -96,38 +107,9 @@ else if (_status != null)
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (!firstRender) return;
-        _loading = true;
-        try
-        {
-            await Task.Delay(1, _cts.Token);
-            var token = _cts.Token;
-            await ClientSettingsService.LoadSettingsAsync();
-            _status = await StatusClient.GetStatusAsync(token);
-            if (_status != null)
-            {
-                try
-                {
-                    _configSet = await ConfigSetClient.GetConfigSetAsync(token);
-                }
-                catch
-                {
-                    // Config set is optional for Dnsmasq page
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            // Component disposed or navigated away; ignore
-        }
-        catch (Exception ex)
-        {
-            _error = ex.Message;
-        }
-        finally
-        {
-            _loading = false;
-            StateHasChanged();
-        }
+        // Run the first status read away from the renderer callback. LoadStatusAsync posts its
+        // final UI update through InvokeAsync once the circuit is available again.
+        _ = LoadStatusAsync(initialLoad: true);
     }
 
     private void OpenServiceStatusSettings() => SettingsModalService.Open(SettingsModalContext.ServicePolling, "Service status polling");
@@ -145,39 +127,87 @@ else if (_status != null)
     {
         if (_refreshing)
             return;
-        _refreshing = true;
+
+        await LoadStatusAsync(initialLoad: _status == null);
+    }
+
+    private Task RetryStatusAsync() => LoadStatusAsync(initialLoad: _status == null);
+
+    private async Task LoadStatusAsync(bool initialLoad)
+    {
+        if (_disposed)
+            return;
+
+        var request = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        var previous = Interlocked.Exchange(ref _activeLoadCts, request);
+        previous?.Cancel();
+
+        var hadStatus = _status != null;
+        if (initialLoad && !hadStatus)
+            _loading = true;
+        _refreshing = !initialLoad || hadStatus;
+        _loadError = null;
         try
         {
-            _status = await StatusClient.GetStatusAsync(_cts.Token);
-            if (_status != null)
+            await ClientSettingsService.LoadSettingsAsync();
+            request.Token.ThrowIfCancellationRequested();
+            var nextStatus = await StatusClient.GetStatusAsync(request.Token);
+            if (!IsCurrentLoad(request))
+                return;
+
+            DnsmasqConfigSet? nextConfigSet = null;
+            if (nextStatus != null)
             {
                 try
                 {
-                    _configSet = await ConfigSetClient.GetConfigSetAsync(_cts.Token);
+                    nextConfigSet = await ConfigSetClient.GetConfigSetAsync(request.Token);
+                }
+                catch (OperationCanceledException) when (request.IsCancellationRequested)
+                {
+                    return;
                 }
                 catch
                 {
                     // Config set is optional for the status dashboard.
-                    _configSet = null;
                 }
             }
-            else
-            {
-                _configSet = null;
-            }
-            await InvokeAsync(StateHasChanged);
+
+            if (!IsCurrentLoad(request))
+                return;
+            _status = nextStatus;
+            _configSet = nextConfigSet;
         }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException)
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (_disposed || request.IsCancellationRequested)
         {
             // Component disposed (e.g. navigated away) while callback was pending; ignore
         }
+        catch (Exception ex)
+        {
+            if (IsCurrentLoad(request))
+            {
+                _loadError = hadStatus
+                    ? $"Could not refresh service configuration. Showing previously loaded data. Try again. {ex.Message}"
+                    : $"Could not load service configuration. Try again. {ex.Message}";
+            }
+        }
         finally
         {
-            _refreshing = false;
-            await InvokeAsync(StateHasChanged);
+            var isCurrent = ReferenceEquals(_activeLoadCts, request);
+            if (isCurrent)
+            {
+                _activeLoadCts = null;
+                _loading = false;
+                _refreshing = false;
+                if (!_disposed)
+                    await InvokeAsync(StateHasChanged);
+            }
+            request.Dispose();
         }
     }
+
+    private bool IsCurrentLoad(CancellationTokenSource request) =>
+        !_disposed && !request.IsCancellationRequested && ReferenceEquals(_activeLoadCts, request);
 
     private async Task ReloadDnsmasq()
     {
@@ -185,7 +215,7 @@ else if (_status != null)
         _reloading = true;
         try
         {
-            var token = _cts.Token;
+            var token = _disposeCts.Token;
             var result = await ReloadClient.ReloadAsync(token);
             if (result.Success)
             {
@@ -213,8 +243,10 @@ else if (_status != null)
 
     public void Dispose()
     {
+        _disposed = true;
         SettingsModalService.SettingsChanged -= OnSettingsChanged;
-        _cts.Cancel();
-        _cts.Dispose();
+        _disposeCts.Cancel();
+        _activeLoadCts?.Cancel();
+        _disposeCts.Dispose();
     }
 }

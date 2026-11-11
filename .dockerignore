@@ -36,3 +36,10 @@
 **/.vscode
 **/.idea
 **/*.csproj.user
+
+# Disposable harness mounts and generated delivery artifacts.
+testdata-mount
+artifacts
+**/*.log
+**/*.zip
+**/*.local

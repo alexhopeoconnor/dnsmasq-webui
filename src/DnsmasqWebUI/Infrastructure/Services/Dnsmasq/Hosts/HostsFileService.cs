@@ -3,6 +3,7 @@ using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig.Metadata;
 using DnsmasqWebUI.Infrastructure.Serialization.Parsers.DnsmasqConfig;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Hosts.Abstractions;
+using DnsmasqWebUI.Infrastructure.Services.Common.Files;
 using DnsmasqWebUI.Models.Hosts;
 using Microsoft.Extensions.Logging;
 
@@ -38,25 +39,8 @@ public class HostsFileService : IHostsFileService
         var path = set.ManagedHostsFilePath;
         if (string.IsNullOrEmpty(path))
             throw new InvalidOperationException("No managed hosts path configured. Set Dnsmasq:MainConfigPath and optionally Dnsmasq:ManagedFilesDirectory or Dnsmasq:ManagedHostsFileName to enable hosts editing.");
-        var dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-            Directory.CreateDirectory(dir);
-
-        var tmpPath = Path.Combine(
-            string.IsNullOrEmpty(dir) ? Directory.GetCurrentDirectory() : dir,
-            $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
         var lines = entries.Select(HostsFileLineParser.ToLine).ToList();
-        try
-        {
-            await File.WriteAllLinesAsync(tmpPath, lines, DnsmasqFileEncoding.Utf8NoBom, ct);
-            // Same-directory replacement avoids readers observing a partially written hosts file.
-            File.Move(tmpPath, path, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(tmpPath))
-                File.Delete(tmpPath);
-        }
+        await AtomicFileWriter.WriteAllLinesAsync(path, lines, ct);
 
         _hostsCache.NotifyWeWroteManagedHosts(entries);
         _logger.LogInformation("Wrote managed hosts file: {Path}", path);

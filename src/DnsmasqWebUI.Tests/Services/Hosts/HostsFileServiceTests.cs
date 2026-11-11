@@ -54,8 +54,31 @@ public sealed class HostsFileServiceTests
             await fixture.Service.WriteAsync(entries);
 
             Assert.Equal("192.0.2.1 router gateway # managed locally" + Environment.NewLine, await File.ReadAllTextAsync(fixture.ManagedHostsPath));
+            if (OperatingSystem.IsLinux())
+                Assert.Equal((UnixFileMode)0x1a4, File.GetUnixFileMode(fixture.ManagedHostsPath)); // 0644
             Assert.Same(entries, fixture.Cache.LastNotifiedEntries);
             Assert.Empty(Directory.GetFiles(fixture.Directory, ".zz-managed.hosts.*.tmp"));
+        }
+        finally
+        {
+            fixture.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task WriteAsync_preserves_existing_hosts_read_permissions()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var fixture = CreateFixture();
+        try
+        {
+            await File.WriteAllTextAsync(fixture.ManagedHostsPath, "192.0.2.1 previous\n");
+            File.SetUnixFileMode(fixture.ManagedHostsPath, (UnixFileMode)0x1a4);
+
+            await fixture.Service.WriteAsync([new HostEntry { Address = "192.0.2.2", Names = ["replacement"] }]);
+
+            Assert.Equal((UnixFileMode)0x1a4, File.GetUnixFileMode(fixture.ManagedHostsPath));
+            Assert.Equal("192.0.2.2 replacement" + Environment.NewLine, await File.ReadAllTextAsync(fixture.ManagedHostsPath));
         }
         finally
         {

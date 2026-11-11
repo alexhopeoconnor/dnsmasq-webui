@@ -1,5 +1,4 @@
 @page "/filters"
-@rendermode InteractiveServer
 @namespace DnsmasqWebUI.Components.Pages
 @using DnsmasqWebUI.Models.Dnsmasq
 @using DnsmasqWebUI.Models.Dnsmasq.EffectiveConfig
@@ -23,20 +22,33 @@
 @inject IOptions<ApplicationOptions> AppOptions
 @inject IJSRuntime JSRuntime
 @inject INotificationService NotificationService
+@inject ILogger<Filters> Logger
 
 <PageTitle>Filters | @AppTitle</PageTitle>
 
 <div class="filters-page">
 <h1 class="page-title">Resolver policy</h1>
 
-@if (_status == null)
+@if (_loadError != null)
+{
+    <div class="alert alert-danger" role="alert">
+        @_loadError
+        @if (_status != null)
+        {
+            <span>Showing the last loaded configuration. Your draft is preserved.</span>
+        }
+        <button type="button" class="btn btn-sm btn-outline-danger ms-2" @onclick="LoadAsync" disabled="@_loading">Retry</button>
+    </div>
+}
+
+@if (_status == null && _loadError == null)
 {
     <p class="d-flex align-items-center gap-2">
         <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
         Loading...
     </p>
 }
-else
+else if (_status != null)
 {
     @if (_status.DnsmasqStatus == "inactive" || _status.DnsmasqStatus == "unknown")
     {
@@ -120,6 +132,7 @@ else
             <div class="alert alert-danger py-2">@_filterError</div>
         }
 
+        <LocalUnsavedInputBoundary ResetKey="_localEditorResetKey">
         @if (ShowSection(FilterPolicyCategory.Blocking))
         {
             <div class="mb-4">
@@ -275,6 +288,7 @@ else
                                    OnRemove="OnRowRemove" />
             </div>
         }
+        </LocalUnsavedInputBoundary>
     </section>
 }
 </div>
@@ -311,6 +325,9 @@ else
 
     private string AppTitle => AppOptions!.Value!.EffectiveTitle;
     private DnsmasqServiceStatus? _status;
+    private bool _loading;
+    private string? _loadError;
+    private readonly CancellationTokenSource _loadCts = new();
     private IReadOnlyList<FilterPolicyGroup> _groups = [];
     private FilterSourceFileFilterBuilder _sourceFilterBuilder = new([], null);
     private IJSObjectReference? _filtersTableScrollCueModule;
@@ -347,6 +364,7 @@ else
     private string? _simpleEditOriginal;
     private string? _simpleEditOccurrenceId;
     private FilterPolicyKind? _simpleEditKind;
+    private int _localEditorResetKey;
 
     private bool ShowSection(FilterPolicyCategory c) =>
         _categoryChip is null || _categoryChip == c;
@@ -433,6 +451,7 @@ else
         _addressEditingRaw = null;
         _addressEditingOccurrenceId = null;
         _addressModel.ResetForAdd();
+        ResetLocalEditorDirtyState();
         StateHasChanged();
     }
 
@@ -481,6 +500,7 @@ else
         _splitEditingOccurrenceId = null;
         _splitEditingKind = null;
         _splitModel.Reset();
+        ResetLocalEditorDirtyState();
         StateHasChanged();
     }
 
@@ -874,12 +894,14 @@ else
         _simpleEditOriginal = null;
         _simpleEditOccurrenceId = null;
         _simpleEditKind = null;
+        ResetLocalEditorDirtyState();
     }
 
-    protected override async Task OnInitializedAsync()
+    private void ResetLocalEditorDirtyState() => _localEditorResetKey++;
+
+    protected override void OnInitialized()
     {
         Session.Changed += OnSessionChanged;
-        await LoadAsync();
     }
 
     private void OnSessionChanged()
@@ -897,10 +919,16 @@ else
     {
         if (firstRender)
         {
+            // Avoid holding the server-prerender response open on configuration I/O. The
+            // interactive circuit performs the first read and renders the same loading/error UI.
+            // Keep the initial I/O off the renderer callback; completion schedules its own UI
+            // update through the component dispatcher.
+            _ = LoadAsync();
+
             _filtersTableScrollCueModule = await JSRuntime.InvokeAsyncSafe<IJSObjectReference>(
                 "import",
                 default,
-                "/js/modules/table-scroll-cue.js");
+                "./js/modules/table-scroll-cue.js");
             if (_filtersTableScrollCueModule != null)
                 await _filtersTableScrollCueModule.InvokeVoidAsyncSafe("initTableScrollCue");
         }
@@ -911,6 +939,8 @@ else
     public async ValueTask DisposeAsync()
     {
         Session.Changed -= OnSessionChanged;
+        _loadCts.Cancel();
+        _loadCts.Dispose();
         await CleanupFiltersTableScrollCueAsync();
     }
 
@@ -931,32 +961,30 @@ else
         }
     }
 
-    private async Task RefreshStatusAsync()
-    {
-        try
-        {
-            _status = await StatusClient.GetStatusAsync();
-            RebuildGroups();
-            RebuildSourceBuilder();
-            await InvokeAsync(StateHasChanged);
-        }
-        catch
-        {
-            // ignore
-        }
-    }
+    private Task RefreshStatusAsync() => LoadAsync();
 
     private async Task LoadAsync()
     {
+        if (_loading || _loadCts.IsCancellationRequested) return;
+        _loading = true;
+        _loadError = null;
         try
         {
-            _status = await StatusClient.GetStatusAsync();
+            _status = await StatusClient.GetStatusAsync(_loadCts.Token);
             RebuildGroups();
             RebuildSourceBuilder();
         }
-        catch
+        catch (OperationCanceledException) when (_loadCts.IsCancellationRequested) { }
+        catch (Exception ex)
         {
-            // leave null
+            Logger.LogError(ex, "Loading resolver policy failed");
+            _loadError = "Could not load resolver policy. Try again.";
+        }
+        finally
+        {
+            _loading = false;
+            if (!_loadCts.IsCancellationRequested)
+                await InvokeAsync(StateHasChanged);
         }
     }
 }

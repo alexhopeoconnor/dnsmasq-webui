@@ -1,0 +1,36 @@
+@using DnsmasqWebUI.Infrastructure.Services.UI.UnsavedWork.Abstractions
+@inject IUnsavedWorkRegistry UnsavedWork
+@inject IJSRuntime JSRuntime
+@implements IDisposable
+
+<NavigationLock ConfirmExternalNavigation="@UnsavedWork.HasAnyUnsavedWork"
+                OnBeforeInternalNavigation="ConfirmInternalNavigationAsync" />
+
+@code {
+    protected override void OnInitialized() => UnsavedWork.Changed += OnUnsavedWorkChanged;
+
+    private void OnUnsavedWorkChanged() => _ = InvokeAsync(StateHasChanged);
+
+    private async Task ConfirmInternalNavigationAsync(LocationChangingContext context)
+    {
+        // Shared staged config is deliberately circuit-scoped and survives route changes. Only
+        // an editor's local, disposable input needs confirmation for internal navigation.
+        if (!UnsavedWork.HasLocalEditorInput)
+            return;
+
+        try
+        {
+            var leave = await JSRuntime.InvokeAsync<bool>(
+                "confirm",
+                "You have unfinished form input that will be discarded. Leave this page?");
+            if (!leave)
+                context.PreventNavigation();
+        }
+        catch (JSDisconnectedException)
+        {
+            context.PreventNavigation();
+        }
+    }
+
+    public void Dispose() => UnsavedWork.Changed -= OnUnsavedWorkChanged;
+}

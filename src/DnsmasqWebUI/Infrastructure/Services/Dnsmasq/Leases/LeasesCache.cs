@@ -15,7 +15,8 @@ public sealed class LeasesCache : ILeasesCache, IDisposable
     /// <summary>After this many seconds, cached data is treated as stale and re-read on next request (fallback if FileSystemWatcher missed an event).</summary>
     private const int StaleCacheSeconds = 120;
 
-    private readonly string? _path;
+    private readonly IConfigSetCache _configSetCache;
+    private string? _path;
     private readonly ILogger<LeasesCache> _logger;
     private FileSystemWatcher? _watcher;
     private readonly object _lock = new();
@@ -23,42 +24,61 @@ public sealed class LeasesCache : ILeasesCache, IDisposable
     private DateTime? _lastReadUtc;
     private bool _dirty = true;
 
-    public LeasesCache(IDnsmasqConfigSetService configSetService, ILogger<LeasesCache> logger)
+    public LeasesCache(IConfigSetCache configSetCache, ILogger<LeasesCache> logger)
     {
-        _path = configSetService.GetLeasesPath();
+        _configSetCache = configSetCache;
         _logger = logger;
-        if (string.IsNullOrEmpty(_path))
+    }
+
+    private void SetPath(string? path)
+    {
+        lock (_lock)
         {
-            _logger.LogDebug("Leases path not configured; no file watcher");
-            return;
-        }
-        var dir = Path.GetDirectoryName(_path);
-        var fileName = Path.GetFileName(_path);
-        if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(fileName))
-        {
-            _logger.LogDebug("Invalid leases path for watcher: {Path}", _path);
-            return;
-        }
-        try
-        {
-            if (!Directory.Exists(dir))
+            if (string.Equals(_path, path, StringComparison.Ordinal))
+                return;
+
+            _watcher?.Dispose();
+            _watcher = null;
+            _path = path;
+            _cache = null;
+            _lastReadUtc = null;
+            _dirty = true;
+
+            if (string.IsNullOrEmpty(path))
             {
-                _logger.LogDebug("Leases directory does not exist yet: {Dir}", dir);
+                _logger.LogDebug("Leases path not configured; no file watcher");
                 return;
             }
-            _watcher = new FileSystemWatcher(dir)
+
+            var dir = Path.GetDirectoryName(path);
+            var fileName = Path.GetFileName(path);
+            if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(fileName))
             {
-                Filter = fileName,
-                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size
-            };
-            _watcher.Changed += OnFileChanged;
-            _watcher.Created += OnFileChanged;
-            _watcher.EnableRaisingEvents = true;
-            _logger.LogDebug("Watching leases file: {Path}", _path);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Could not create file watcher for leases: {Path}", _path);
+                _logger.LogDebug("Invalid leases path for watcher: {Path}", path);
+                return;
+            }
+
+            try
+            {
+                if (!Directory.Exists(dir))
+                {
+                    _logger.LogDebug("Leases directory does not exist yet: {Dir}", dir);
+                    return;
+                }
+                _watcher = new FileSystemWatcher(dir)
+                {
+                    Filter = fileName,
+                    NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size
+                };
+                _watcher.Changed += OnFileChanged;
+                _watcher.Created += OnFileChanged;
+                _watcher.EnableRaisingEvents = true;
+                _logger.LogDebug("Watching leases file: {Path}", path);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not create file watcher for leases: {Path}", path);
+            }
         }
     }
 
@@ -78,11 +98,8 @@ public sealed class LeasesCache : ILeasesCache, IDisposable
         }
     }
 
-    public (bool Available, IReadOnlyList<LeaseEntry>? Entries) GetOrRefresh(CancellationToken ct = default)
+    private (bool Available, IReadOnlyList<LeaseEntry>? Entries) GetOrRefresh(string path, CancellationToken ct)
     {
-        if (string.IsNullOrEmpty(_path))
-            return (false, null);
-
         lock (_lock)
         {
             if (!_dirty && _cache.HasValue && _lastReadUtc.HasValue)
@@ -93,9 +110,9 @@ public sealed class LeasesCache : ILeasesCache, IDisposable
                 _dirty = true;
             }
 
-            if (!File.Exists(_path))
+            if (!File.Exists(path))
             {
-                _logger.LogDebug("Leases file not found: {Path}", _path);
+                _logger.LogDebug("Leases file not found: {Path}", path);
                 _cache = (true, Array.Empty<LeaseEntry>());
                 _lastReadUtc = DateTime.UtcNow;
                 _dirty = false;
@@ -103,7 +120,7 @@ public sealed class LeasesCache : ILeasesCache, IDisposable
             }
             try
             {
-                var lines = File.ReadAllLines(_path, Encoding.UTF8);
+                var lines = File.ReadAllLines(path, Encoding.UTF8);
                 var entries = new List<LeaseEntry>();
                 foreach (var line in lines)
                 {
@@ -118,7 +135,7 @@ public sealed class LeasesCache : ILeasesCache, IDisposable
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to read leases file: {Path}", _path);
+                _logger.LogWarning(ex, "Failed to read leases file: {Path}", path);
                 _cache = (true, null);
                 _lastReadUtc = DateTime.UtcNow;
                 _dirty = false;
@@ -129,16 +146,25 @@ public sealed class LeasesCache : ILeasesCache, IDisposable
 
     public async Task<(bool Available, IReadOnlyList<LeaseEntry>? Entries)> GetOrRefreshAsync(CancellationToken ct = default)
     {
-        if (string.IsNullOrEmpty(_path))
+        // Do not synchronously block a component or request thread while the config snapshot is
+        // cold. The old constructor-time GetLeasesPath() call did exactly that and could leave
+        // the DHCP route waiting indefinitely for a worker needed to produce the snapshot.
+        var snapshot = await _configSetCache.GetSnapshotAsync(ct).ConfigureAwait(false);
+        var path = snapshot.Config.DhcpLeaseFilePath;
+        if (string.IsNullOrEmpty(path))
             return (false, null);
 
+        SetPath(path);
         // Run file I/O on thread pool to avoid blocking
-        return await Task.Run(() => GetOrRefresh(ct), ct);
+        return await Task.Run(() => GetOrRefresh(path, ct), ct).ConfigureAwait(false);
     }
 
     public void Dispose()
     {
-        _watcher?.Dispose();
-        _watcher = null;
+        lock (_lock)
+        {
+            _watcher?.Dispose();
+            _watcher = null;
+        }
     }
 }

@@ -1,5 +1,4 @@
 @page "/dns-records"
-@rendermode InteractiveServer
 @namespace DnsmasqWebUI.Components.Pages
 @using DnsmasqWebUI.Models.Dnsmasq.EffectiveConfig
 @using DnsmasqWebUI.Components.EffectiveConfig
@@ -14,20 +13,33 @@
 @inject IDnsRecordDirectiveCodecProvider DnsRecordCodecs
 @inject IOptions<ApplicationOptions> AppOptions
 @inject IJSRuntime JSRuntime
+@inject ILogger<DnsRecords> Logger
 
 <PageTitle>DNS records | @AppTitle</PageTitle>
 
 <div class="dns-records-page">
 <h1 class="page-title">DNS Records</h1>
 
-@if (_status == null)
+@if (_loadError != null)
+{
+    <div class="alert alert-danger" role="alert">
+        @_loadError
+        @if (_status != null)
+        {
+            <span>Showing the last loaded configuration. Your draft is preserved.</span>
+        }
+        <button type="button" class="btn btn-sm btn-outline-danger ms-2" @onclick="LoadAsync" disabled="@_loading">Retry</button>
+    </div>
+}
+
+@if (_status == null && _loadError == null)
 {
     <p class="d-flex align-items-center gap-2">
         <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
         Loading...
     </p>
 }
-else
+else if (_status != null)
 {
     @if (_status.DnsmasqStatus == "inactive" || _status.DnsmasqStatus == "unknown")
     {
@@ -43,37 +55,7 @@ else
         <EffectiveConfigSection Status="_status" Context="EffectiveConfigContext.DnsRecords" ShowSearchBox="true" OnSaveCompleted="RefreshStatusAsync" />
     </section>
 
-    <section class="page-section">
-        <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
-            <h2 class="page-section-title mb-0">MX defaults</h2>
-            <SectionHelpButton HelpText="@MxDefaultsSectionHelpText" />
-        </div>
-        <p class="text-muted small">
-            Quick access to <code>mx-target</code>, <code>localmx</code>, and <code>selfmx</code>. These also appear in <strong>Effective configuration</strong>; use either surface.
-            They affect how <code>mx-host</code> and local mail exchanger behaviour work.
-        </p>
-        <div class="row g-2 align-items-end dns-mx-defaults">
-            <div class="col-md-4">
-                <label class="form-label small mb-0" for="mx-target-input">mx-target</label>
-                <input id="mx-target-input" class="form-control form-control-sm" @bind="_mxTargetDraft" @bind:event="oninput" disabled="@(_mxTargetReadOnly)" title="@_mxTargetTitle" />
-            </div>
-            <div class="col-md-2 form-check">
-                <input id="localmx-check" type="checkbox" class="form-check-input" @bind="_localmxDraft" disabled="@(_localmxReadOnly)" />
-                <label class="form-check-label small" for="localmx-check">localmx</label>
-            </div>
-            <div class="col-md-2 form-check">
-                <input id="selfmx-check" type="checkbox" class="form-check-input" @bind="_selfmxDraft" disabled="@(_selfmxReadOnly)" />
-                <label class="form-check-label small" for="selfmx-check">selfmx</label>
-            </div>
-            <div class="col-md-3">
-                <button type="button" class="btn btn-sm btn-primary" @onclick="ApplyMxDefaultsAsync" disabled="@(_mxDefaultsAllReadOnly)">Apply MX defaults</button>
-            </div>
-        </div>
-        @if (_mxDefaultsError != null)
-        {
-            <p class="text-danger small mt-2 mb-0">@_mxDefaultsError</p>
-        }
-    </section>
+    <MxDefaultsEditor Status="_status" />
 
     <section class="page-section">
         <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
@@ -149,29 +131,11 @@ else
             }
         </div>
 
-        <div class="mb-2 d-flex flex-wrap gap-1">
-            <span class="small text-muted align-self-center me-1">Add:</span>
-            <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => OpenAddCommon(DnsRecordFamily.Cname)">CNAME</button>
-            <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => OpenAddCommon(DnsRecordFamily.HostRecord)">host-record</button>
-            <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => OpenAddCommon(DnsRecordFamily.Txt)">TXT</button>
-            <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => OpenAddCommon(DnsRecordFamily.Ptr)">PTR</button>
-            <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => OpenAddCommon(DnsRecordFamily.Mx)">MX</button>
-            <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => OpenAddCommon(DnsRecordFamily.Srv)">SRV</button>
-            <div class="dropdown d-inline-block">
-                <button class="btn btn-sm btn-outline-secondary dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">Advanced type</button>
-                <ul class="dropdown-menu dropdown-menu-end">
-                    @foreach (var t in DnsRecordAdvancedTemplates.All)
-                    {
-                        <li>
-                            <button type="button" class="dropdown-item small" @onclick="() => OpenAddAdvanced(t.OptionName)">@t.Title</button>
-                        </li>
-                    }
-                </ul>
-            </div>
-        </div>
+        <AdvancedRecordSelector OnAddCommon="OpenAddCommon" OnAddAdvanced="OpenAddAdvanced" />
 
         @if (EditorOpen)
         {
+            <LocalUnsavedInputBoundary Active="EditorOpen">
             <div class="dns-record-editor-panel border rounded p-3 mb-3 bg-light">
                 @if (_addCommonFamily == DnsRecordFamily.Cname || (_editExisting?.Family == DnsRecordFamily.Cname))
                 {
@@ -205,6 +169,7 @@ else
                                             OnCancel="CloseEditor" />
                 }
             </div>
+            </LocalUnsavedInputBoundary>
         }
 
         @if (ShowCommonSection)
@@ -237,10 +202,6 @@ else
 </div>
 
 @code {
-    private const string MxDefaultsSectionHelpText =
-        "mx-target sets the default mail exchanger host for local MX records. localmx and selfmx adjust how dnsmasq generates MX when you use mx-host or local mail routing. "
-        + "You can change these in Effective configuration as well; both views edit the same options.";
-
     private const string StructuredRecordsSectionHelpText =
         "Each row is one effective-config line for a DNS directive (cname, host-record, srv-host, etc.). "
         + "Summary is a readable preview; the raw line is the exact value dnsmasq will use. "
@@ -262,6 +223,9 @@ else
 
     private string AppTitle => AppOptions!.Value!.EffectiveTitle;
     private DnsmasqServiceStatus? _status;
+    private bool _loading;
+    private string? _loadError;
+    private readonly CancellationTokenSource _loadCts = new();
     private IReadOnlyList<DnsRecordRow> _allRows = [];
     private DnsRecordsQueryState _query = new("", DnsRecordsUiFamily.All, null, true, false);
     private string _sourceFileFilter = "";
@@ -271,16 +235,6 @@ else
     private DnsRecordRow? _editExisting;
     private DnsRecordFamily? _addCommonFamily;
     private string? _addAdvancedOption;
-
-    private string _mxTargetDraft = "";
-    private bool _localmxDraft;
-    private bool _selfmxDraft;
-    private bool _mxTargetReadOnly = true;
-    private bool _localmxReadOnly = true;
-    private bool _selfmxReadOnly = true;
-    private bool _mxDefaultsAllReadOnly = true;
-    private string? _mxTargetTitle;
-    private string? _mxDefaultsError;
     private string? _recordsError;
 
     private DnsRecordsFileFilterBuilder FileFilterBuilder => new(_allRows, _status?.ManagedFilePath);
@@ -298,10 +252,9 @@ else
 
     private bool ShowAdvancedSection => _query.UiFamily is DnsRecordsUiFamily.All or DnsRecordsUiFamily.Advanced;
 
-    protected override async Task OnInitializedAsync()
+    protected override void OnInitialized()
     {
         Session.Changed += OnSessionChanged;
-        await LoadAsync();
     }
 
     private void OnSessionChanged()
@@ -309,7 +262,6 @@ else
         if (_status != null)
         {
             RebuildRows();
-            SyncMxDraftsFromStatus();
         }
 
         _ = InvokeAsync(StateHasChanged);
@@ -451,63 +403,7 @@ else
         return true;
     }
 
-    private void SyncMxDraftsFromStatus()
-    {
-        if (_status == null)
-        {
-            _mxDefaultsAllReadOnly = true;
-            return;
-        }
-
-        var mxTargetField = PageEditor.Field(EffectiveConfigSections.SectionDnsRecords, DnsmasqConfKeys.MxTarget);
-        var localmxField = PageEditor.Field(EffectiveConfigSections.SectionDnsRecords, DnsmasqConfKeys.Localmx);
-        var selfmxField = PageEditor.Field(EffectiveConfigSections.SectionDnsRecords, DnsmasqConfKeys.Selfmx);
-
-        _mxTargetDraft = PageEditor.GetEffectiveValue(_status, mxTargetField) as string ?? "";
-        _localmxDraft = PageEditor.GetEffectiveValue(_status, localmxField) is bool lm && lm;
-        _selfmxDraft = PageEditor.GetEffectiveValue(_status, selfmxField) is bool sm && sm;
-        var src = _status.EffectiveConfigSources;
-        _mxTargetReadOnly = src?.MxTarget?.IsReadOnly == true;
-        _localmxReadOnly = src?.Localmx?.IsReadOnly == true;
-        _selfmxReadOnly = src?.Selfmx?.IsReadOnly == true;
-        _mxDefaultsAllReadOnly = _mxTargetReadOnly && _localmxReadOnly && _selfmxReadOnly;
-        _mxTargetTitle = src?.MxTarget?.GetReadOnlyTooltip();
-    }
-
-    private async Task ApplyMxDefaultsAsync()
-    {
-        _mxDefaultsError = null;
-        if (_status == null || _mxDefaultsAllReadOnly)
-            return;
-        try
-        {
-            PageEditor.EnsureEditMode();
-            if (!_mxTargetReadOnly)
-                PageEditor.SetSingleValue(_status, PageEditor.Field(EffectiveConfigSections.SectionDnsRecords, DnsmasqConfKeys.MxTarget),
-                    string.IsNullOrWhiteSpace(_mxTargetDraft) ? null : _mxTargetDraft.Trim());
-            if (!_localmxReadOnly)
-                PageEditor.SetSingleValue(_status, PageEditor.Field(EffectiveConfigSections.SectionDnsRecords, DnsmasqConfKeys.Localmx), _localmxDraft);
-            if (!_selfmxReadOnly)
-                PageEditor.SetSingleValue(_status, PageEditor.Field(EffectiveConfigSections.SectionDnsRecords, DnsmasqConfKeys.Selfmx), _selfmxDraft);
-            await RefreshStatusAsync();
-        }
-        catch (Exception ex)
-        {
-            _mxDefaultsError = ex.Message;
-        }
-    }
-
-    private async Task RefreshStatusAsync()
-    {
-        try
-        {
-            _status = await StatusClient.GetStatusAsync();
-            RebuildRows();
-            SyncMxDraftsFromStatus();
-            await InvokeAsync(StateHasChanged);
-        }
-        catch { /* ignore */ }
-    }
+    private Task RefreshStatusAsync() => LoadAsync();
 
     private void RebuildRows()
     {
@@ -522,15 +418,25 @@ else
 
     private async Task LoadAsync()
     {
+        if (_loading || _loadCts.IsCancellationRequested) return;
+        _loading = true;
+        _loadError = null;
         try
         {
-            _status = await StatusClient.GetStatusAsync();
+            _status = await StatusClient.GetStatusAsync(_loadCts.Token);
             RebuildRows();
-            SyncMxDraftsFromStatus();
         }
-        catch
+        catch (OperationCanceledException) when (_loadCts.IsCancellationRequested) { }
+        catch (Exception ex)
         {
-            // stay null
+            Logger.LogError(ex, "Loading DNS records failed");
+            _loadError = "Could not load DNS records. Try again.";
+        }
+        finally
+        {
+            _loading = false;
+            if (!_loadCts.IsCancellationRequested)
+                await InvokeAsync(StateHasChanged);
         }
     }
 
@@ -538,10 +444,16 @@ else
     {
         if (firstRender)
         {
+            // Initial I/O belongs to the interactive render. Keeping prerender free of
+            // service reads lets a direct route request return its loading state promptly.
+            // Keep the initial I/O off the renderer callback; LoadAsync marshals its final
+            // render notification through InvokeAsync.
+            _ = LoadAsync();
+
             _dnsRecordsTableScrollCueModule = await JSRuntime.InvokeAsyncSafe<IJSObjectReference>(
                 "import",
                 default,
-                "/js/modules/table-scroll-cue.js");
+                "./js/modules/table-scroll-cue.js");
             if (_dnsRecordsTableScrollCueModule != null)
                 await _dnsRecordsTableScrollCueModule.InvokeVoidAsyncSafe("initTableScrollCue");
         }
@@ -552,6 +464,8 @@ else
     public async ValueTask DisposeAsync()
     {
         Session.Changed -= OnSessionChanged;
+        _loadCts.Cancel();
+        _loadCts.Dispose();
         await CleanupDnsRecordsTableScrollCueAsync();
     }
 

@@ -1,15 +1,15 @@
 using DnsmasqWebUI.Extensions.Interop;
 using DnsmasqWebUI.Infrastructure.Client.Abstractions;
+using DnsmasqWebUI.Infrastructure.Services.Logs.Abstractions;
 using DnsmasqWebUI.Models.Logs;
 using Microsoft.AspNetCore.Components;
-using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.JSInterop;
 
 namespace DnsmasqWebUI.Components.Dnsmasq.AppLogs;
 
 /// <summary>
-/// App logs block: connects to LogsHub, receives AppLogsUpdate pushes, polls at interval as fallback.
-/// Snapshot on connect; RequestAppLogsUpdate on poll. Log level is configurable at runtime (persisted to appsettings.Overrides.json).
+/// App log panel for an interactive-server circuit. It snapshots the local ring buffer and uses
+/// a bounded local fan-out feed; it never creates a second SignalR client connection to itself.
 /// </summary>
 public partial class AppLogsSection : IAsyncDisposable
 {
@@ -20,26 +20,24 @@ public partial class AppLogsSection : IAsyncDisposable
     private bool _justUpdated;
     private bool _logsContentReceived;
     private bool _refreshing;
+    private bool _listening;
     private int _intervalSeconds;
     private string _logLevel = "Information";
     private bool _logLevelDisabled;
     private bool _filtersModalVisible;
-    private HubConnection? _hubConnection;
+    private ILocalLogsSubscription? _subscription;
+    private Task? _receiveTask;
     private IJSObjectReference? _logsJs;
     private Timer? _pollTimer;
     private Timer? _justUpdatedResetTimer;
     private readonly CancellationTokenSource _cts = new();
 
     [Parameter] public int RefreshIntervalSeconds { get; set; } = 15;
-
     [Parameter] public int LogsMaxLines { get; set; } = 500;
-
     [Parameter] public bool LogsAutoScroll { get; set; } = true;
-
     [Parameter] public EventCallback OnOpenSettings { get; set; }
 
-    private string _initialPlaceholder => _hubConnection?.State == HubConnectionState.Connected ? "Waiting for logs…" : "Connecting…";
-
+    private string _initialPlaceholder => _listening ? "Waiting for logs…" : "Connecting…";
     private object LogsOptions => new { maxLines = LogsMaxLines, autoScroll = LogsAutoScroll };
 
     protected override void OnParametersSet()
@@ -53,14 +51,6 @@ public partial class AppLogsSection : IAsyncDisposable
     {
         if (!firstRender) return;
         _intervalSeconds = RefreshIntervalSeconds;
-        var hubUri = new Uri(new Uri(Navigation.BaseUri), "hubs/logs").ToString();
-
-        _hubConnection = new HubConnectionBuilder()
-            .WithUrl(hubUri)
-            .WithAutomaticReconnect()
-            .Build();
-
-        _hubConnection.On<LogsUpdatePayload>("AppLogsUpdate", OnAppLogsUpdate);
 
         _logsJs = await JSRuntime.InvokeAsyncSafe<IJSObjectReference>("import", default, "./js/logs.js");
         if (_logsJs == null)
@@ -69,7 +59,9 @@ public partial class AppLogsSection : IAsyncDisposable
             return;
         }
 
-        await _hubConnection.StartAsync(_cts.Token);
+        _subscription = LocalLogsFeed.Subscribe(LocalLogsStream.Application);
+        _receiveTask = ReceiveUpdatesAsync(_subscription);
+        _listening = true;
         RestartPollTimer();
 
         try
@@ -77,15 +69,9 @@ public partial class AppLogsSection : IAsyncDisposable
             _logLevel = await LoggingClient.GetLevelAsync(_cts.Token);
         }
         catch (OperationCanceledException) { }
-        catch (Exception) { /* leave default */ }
+        catch (Exception ex) { Logger.LogDebug(ex, "Could not load app log level"); }
 
-        // Request initial snapshot (replace)
-        try
-        {
-            await _hubConnection.InvokeAsync("RequestAppLogsSnapshot", _cts.Token);
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception) { /* ignore */ }
+        await RequestRefreshAsync();
     }
 
     private void OpenFiltersModal() => _filtersModalVisible = true;
@@ -93,16 +79,23 @@ public partial class AppLogsSection : IAsyncDisposable
 
     private async Task RequestRefreshAsync()
     {
-        if (_hubConnection?.State != HubConnectionState.Connected)
+        if (_cts.Token.IsCancellationRequested || _logsJs == null)
             return;
         _refreshing = true;
         StateHasChanged();
         try
         {
-            await _hubConnection.InvokeAsync("RequestAppLogsSnapshot", _cts.Token);
+            var lines = AppLogsBuffer.GetRecent(maxLines: 1000);
+            var content = string.Join("\n", lines);
+            if (content.Length > 0 && !content.EndsWith('\n'))
+                content += "\n";
+            await ApplyUpdateAsync(new LogsUpdatePayload("replace", content));
         }
         catch (OperationCanceledException) { }
-        catch (Exception) { /* ignore */ }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "Could not refresh app logs for this circuit");
+        }
         finally
         {
             _refreshing = false;
@@ -116,11 +109,10 @@ public partial class AppLogsSection : IAsyncDisposable
         _logLevelDisabled = true;
         try
         {
-            var updated = await LoggingClient.SetLevelAsync(_logLevel, _cts.Token);
-            _logLevel = updated;
+            _logLevel = await LoggingClient.SetLevelAsync(_logLevel, _cts.Token);
         }
         catch (OperationCanceledException) { }
-        catch (Exception) { /* leave binding as-is */ }
+        catch (Exception ex) { Logger.LogDebug(ex, "Could not update app log level"); }
         finally
         {
             _logLevelDisabled = false;
@@ -138,38 +130,41 @@ public partial class AppLogsSection : IAsyncDisposable
             TimeSpan.FromSeconds(_intervalSeconds));
     }
 
-    private async Task PollTick()
+    private Task PollTick() => _cts.Token.IsCancellationRequested ? Task.CompletedTask : RequestRefreshAsync();
+
+    private async Task ReceiveUpdatesAsync(ILocalLogsSubscription subscription)
     {
-        if (_cts.Token.IsCancellationRequested || _hubConnection?.State != HubConnectionState.Connected)
-            return;
         try
         {
-            await _hubConnection.InvokeAsync("RequestAppLogsUpdate", _cts.Token);
+            await foreach (var payload in subscription.ReadAllAsync(_cts.Token))
+            {
+                if (payload.Mode == "resync")
+                {
+                    await InvokeAsync(RequestRefreshAsync);
+                    continue;
+                }
+                await ApplyUpdateAsync(payload);
+            }
         }
-        catch (OperationCanceledException) { }
-        catch (Exception) { /* ignore */ }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (_cts.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "App log feed stopped unexpectedly");
+        }
     }
 
-    private async void OnAppLogsUpdate(LogsUpdatePayload payload)
+    private Task ApplyUpdateAsync(LogsUpdatePayload payload) => InvokeAsync(async () =>
     {
-        try
-        {
-            await InvokeAsync(async () =>
-            {
-                if (_logsJs == null) return;
-                if (payload.Mode == "replace")
-                    await _logsJs.InvokeVoidAsyncSafe("replaceLogs", AppLogsPreId, payload.Content, LogsOptions);
-                else
-                    await _logsJs.InvokeVoidAsyncSafe("appendLogs", AppLogsPreId, payload.Content, LogsOptions);
-                _logsContentReceived = true;
-                SetJustUpdated();
-                StateHasChanged();
-            });
-        }
-        catch (ObjectDisposedException) { /* Component disposed; ignore */ }
-        catch (InvalidOperationException) { /* Circuit disconnected; ignore */ }
-        catch (JSDisconnectedException) { /* Circuit gone before InvokeAsync completed */ }
-    }
+        if (_logsJs == null) return;
+        if (payload.Mode == "replace")
+            await _logsJs.InvokeVoidAsyncSafe("replaceLogs", AppLogsPreId, payload.Content, LogsOptions);
+        else
+            await _logsJs.InvokeVoidAsyncSafe("appendLogs", AppLogsPreId, payload.Content, LogsOptions);
+        _logsContentReceived = true;
+        SetJustUpdated();
+        StateHasChanged();
+    });
 
     private void SetJustUpdated()
     {
@@ -192,12 +187,14 @@ public partial class AppLogsSection : IAsyncDisposable
         _pollTimer?.Dispose();
         _justUpdatedResetTimer?.Dispose();
         _cts.Cancel();
-        _cts.Dispose();
-        if (_hubConnection != null)
+        if (_subscription != null)
+            await _subscription.DisposeAsync();
+        if (_receiveTask != null)
         {
-            await _hubConnection.DisposeAsync();
-            _hubConnection = null;
+            try { await _receiveTask; }
+            catch (OperationCanceledException) { }
         }
+        _cts.Dispose();
         await _logsJs.DisposeAsyncSafe();
         _logsJs = null;
     }

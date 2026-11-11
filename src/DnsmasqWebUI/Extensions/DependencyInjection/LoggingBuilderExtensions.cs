@@ -25,10 +25,12 @@ public static class LoggingBuilderExtensions
         var services = logging.Services;
 
         var buffer = new AppLogsBuffer();
+        var localLogsFeed = new LocalLogsFeed();
         var pushChannel = Channel.CreateBounded<byte>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest });
 
         services.AddSingleton(pushChannel);
         services.AddSingleton<IAppLogsBuffer>(buffer);
+        services.AddSingleton<ILocalLogsFeed>(localLogsFeed);
         services.AddSingleton<ILogsService, LogsService>();
 
         logging.AddProvider(new AppLogsLoggerProvider(buffer, pushChannel, configuration));

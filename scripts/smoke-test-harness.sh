@@ -12,6 +12,15 @@ COMPOSE_FILE="$REPO_ROOT/docker-compose.test.yml"
 SOURCE_DIR="$REPO_ROOT/testdata"
 URL=""
 DNSMASQ_VERSION="${DNSMASQ_VERSION:-latest}"
+DNSMASQ_FEATURES="${DNSMASQ_FEATURES:-default}"
+APP_UMASK="${DNSMASQ_WEBUI_TEST_UMASK:-0077}"
+# Browser proxy fixture can set this before the isolated Compose config is rendered. Keeping it
+# explicit here prevents a caller's normal environment from accidentally leaking a path base
+# into unrelated harness runs.
+TEST_PATH_BASE="${DNSMASQ_WEBUI_TEST_PATH_BASE:-}"
+TEST_ENVIRONMENT="${DNSMASQ_WEBUI_TEST_ENVIRONMENT:-Production}"
+BROWSER_STATUS_FAULT_MARKER="${DNSMASQ_WEBUI_BROWSER_STATUS_FAULT_MARKER:-}"
+FRESH_MANAGED_HOSTS=false
 KEEP=false
 TIMEOUT_SECONDS=120
 PROJECT_NAME="dnsmasq-webui-smoke-$$"
@@ -28,6 +37,9 @@ usage() {
   echo ""
   echo "Options:"
   echo "  --dnsmasq-version VERSION  Pass DNSMASQ_VERSION to the Docker build (default: latest)."
+  echo "  --dnsmasq-features PROFILE default or dnssec-nftset for an upstream source build."
+  echo "  --app-umask MODE          Run the container application with a test-only umask (default: 0077)."
+  echo "  --fresh-managed-hosts     Do not seed Hosts; prove startup creates a readable managed file."
   echo "  --timeout SECONDS          Readiness/DNS wait timeout (default: 120)."
   echo "  --keep                     Keep the temporary containers and mount for inspection on completion/failure."
   echo "  -h, --help                 Show this help."
@@ -109,6 +121,22 @@ while [ $# -gt 0 ]; do
       DNSMASQ_VERSION="$1"
       shift
       ;;
+    --dnsmasq-features)
+      shift
+      [ $# -gt 0 ] || fail "--dnsmasq-features requires a value"
+      DNSMASQ_FEATURES="$1"
+      shift
+      ;;
+    --app-umask)
+      shift
+      [ $# -gt 0 ] || fail "--app-umask requires an octal value"
+      APP_UMASK="$1"
+      shift
+      ;;
+    --fresh-managed-hosts)
+      FRESH_MANAGED_HOSTS=true
+      shift
+      ;;
     --timeout)
       shift
       [ $# -gt 0 ] || fail "--timeout requires a value"
@@ -135,11 +163,28 @@ esac
 if [ "$TIMEOUT_SECONDS" -le 0 ]; then
   fail "--timeout must be a positive integer"
 fi
+case "$APP_UMASK" in
+  [0-7][0-7][0-7]|0[0-7][0-7][0-7]) ;;
+  *) fail "--app-umask must be 077 or 0077" ;;
+esac
 
 require_command docker
 require_command curl
 require_command jq
 require_command tar
+require_command install
+case "$DNSMASQ_FEATURES" in
+  default|dnssec-nftset) ;;
+  *) fail "unknown feature profile: $DNSMASQ_FEATURES" ;;
+esac
+if [ "$DNSMASQ_VERSION" = distro ] && [ "$DNSMASQ_FEATURES" != default ]; then
+  fail "distro builds report the package's own features; do not select a source-build profile"
+fi
+if [ "$DNSMASQ_VERSION" = latest ]; then
+  DNSMASQ_VERSION=$(curl -fsSL https://thekelleys.org.uk/dnsmasq/ | sed -n 's/.*LATEST_IS_\([0-9][0-9.]*\).*/\1/p' | head -n 1)
+  [ -n "$DNSMASQ_VERSION" ] || fail "could not discover latest upstream dnsmasq version"
+  printf 'Latest upstream resolved to: %s\n' "$DNSMASQ_VERSION"
+fi
 docker info >/dev/null 2>&1 || fail "Docker daemon is not available"
 
 MOUNT_DIR="$(mktemp -d /tmp/dnsmasq-webui-smoke.XXXXXX)"
@@ -157,8 +202,14 @@ fi
 
 # Seed a non-empty overlay before dnsmasq starts. The app must append its conf-file= line and then
 # restart/reload dnsmasq; otherwise these names are visible to the API but not resolvable by dnsmasq.
-cp "$SOURCE_DIR/harness/managed-overlay.conf" "$MOUNT_DIR/zz-dnsmasq-webui.conf"
-cp "$SOURCE_DIR/harness/managed-overlay.hosts" "$MOUNT_DIR/zz-dnsmasq-webui.hosts"
+# dnsmasq drops privileges before loading hosts data. These disposable fixtures
+# must remain readable even when the caller has umask 0077 (including tar fallback).
+find "$MOUNT_DIR" -type d -exec chmod 755 {} +
+find "$MOUNT_DIR" -type f -exec chmod 644 {} +
+install -m 644 "$SOURCE_DIR/harness/managed-overlay.conf" "$MOUNT_DIR/zz-dnsmasq-webui.conf"
+if [ "$FRESH_MANAGED_HOSTS" != true ]; then
+  install -m 644 "$SOURCE_DIR/harness/managed-overlay.hosts" "$MOUNT_DIR/zz-dnsmasq-webui.hosts"
+fi
 
 # Let Docker reserve an unused subnet instead of competing with the normal
 # harness's fixed network. Only the disposable fixture copy is rewritten.
@@ -178,7 +229,7 @@ find "$MOUNT_DIR" -type f -exec sed -i "s/172\\.28\\.0\\./$network_prefix./g" {}
 # build version. Publish an ephemeral loopback port and discover it after up.
 base_config="$MOUNT_DIR/compose.base.json"
 smoke_config="$MOUNT_DIR/compose.smoke.json"
-TESTDATA_MOUNT="$MOUNT_DIR" DNSMASQ_VERSION="$DNSMASQ_VERSION" \
+TESTDATA_MOUNT="$MOUNT_DIR" DNSMASQ_VERSION="$DNSMASQ_VERSION" DNSMASQ_FEATURES="$DNSMASQ_FEATURES" DNSMASQ_WEBUI_TEST_UMASK="$APP_UMASK" DNSMASQ_WEBUI_TEST_PATH_BASE="$TEST_PATH_BASE" DNSMASQ_WEBUI_TEST_ENVIRONMENT="$TEST_ENVIRONMENT" DNSMASQ_WEBUI_BROWSER_STATUS_FAULT_MARKER="$BROWSER_STATUS_FAULT_MARKER" \
   docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" config --format json > "$base_config"
 jq --arg network "$NETWORK_NAME" --arg address "$DNS_ADDRESS" '
   .networks.testnet = {name: $network, external: true} |
@@ -190,10 +241,55 @@ COMPOSE_FILE="$smoke_config"
 
 echo "Starting isolated Docker harness ($PROJECT_NAME)..."
 STARTED=true
-docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --build
+docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" build app
+version_output=$(docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" run --rm --no-deps --entrypoint dnsmasq app --version)
+printf '%s\n' "$version_output"
+installed_version=$(printf '%s\n' "$version_output" | sed -n 's/^Dnsmasq version \([0-9][0-9.]*\).*/\1/p' | head -n 1)
+[ -n "$installed_version" ] || fail "could not identify the built daemon version"
+if [ "$DNSMASQ_VERSION" != distro ] && [ "$installed_version" != "$DNSMASQ_VERSION" ]; then
+  fail "requested $DNSMASQ_VERSION but image reports $installed_version"
+fi
+if [ "$DNSMASQ_FEATURES" = dnssec-nftset ]; then
+  printf '%s\n' "$version_output" | grep -Eq '(^|[[:space:]])DNSSEC([[:space:]]|$)' || fail "feature build lacks DNSSEC"
+  printf '%s\n' "$version_output" | grep -Eq '(^|[[:space:]])nftset([[:space:]]|$)' || fail "feature build lacks nftset"
+fi
+# A distro lane must never bypass the application's minimum version. Verify
+# rejection if the packaged daemon is older, otherwise run the full DNS smoke.
+if [ "$DNSMASQ_VERSION" = distro ] && ! printf '%s\n' "$installed_version" | awk -F. '{ exit ($1 > 2 || ($1 == 2 && $2 >= 91)) ? 0 : 1 }'; then
+  docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-build app
+  app_id=$(docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" ps -a -q app)
+  elapsed=0
+  while [ "$elapsed" -lt "$TIMEOUT_SECONDS" ]; do
+    state=$(docker inspect --format '{{.State.Status}}' "$app_id")
+    if [ "$state" = exited ]; then
+      exit_code=$(docker inspect --format '{{.State.ExitCode}}' "$app_id")
+      [ "$exit_code" -ne 0 ] || fail "unsupported daemon unexpectedly exited successfully"
+      docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" logs --no-color app | grep -F 'below minimum 2.91' >/dev/null || fail "app exited for a reason other than minimum version"
+      printf 'Smoke test passed: distro dnsmasq %s is correctly rejected below minimum 2.91.\n' "$installed_version"
+      exit 0
+    fi
+    sleep 2
+    elapsed=$((elapsed + 2))
+  done
+  fail "app did not reject unsupported distro version"
+fi
+docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" up -d --no-build
 URL="http://$(docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" port app 8080)"
 
 wait_for_ready
+
+# The entrypoint sets this before exec'ing dotnet, so it verifies the application process—not
+# the host shell—ran with the restrictive umask. A fresh managed Hosts file is created by the
+# application's startup transaction and must still be readable by dnsmasq.
+actual_umask="$(docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" exec -T app cat /tmp/dnsmasq-webui-test-umask)"
+case "$actual_umask" in
+  *"$APP_UMASK"*) ;;
+  *) fail "container application did not inherit requested umask $APP_UMASK (reported '$actual_umask')" ;;
+esac
+if [ "$FRESH_MANAGED_HOSTS" = true ]; then
+  managed_mode="$(docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" exec -T app stat -c %a /data/zz-dnsmasq-webui.hosts)"
+  [ "$managed_mode" = 644 ] || fail "new managed Hosts file has mode $managed_mode, expected 644 under application umask $APP_UMASK"
+fi
 
 config_set="$(get_json "/api/config/set")"
 expected_files="$(printf '%s\n' \
@@ -213,6 +309,17 @@ if [ "$actual_files" != "$expected_files" ]; then
 fi
 
 status="$(get_json "/api/status")"
+if [ "$DNSMASQ_FEATURES" = dnssec-nftset ]; then
+  printf '%s' "$status" | jq -e '.dnsmasqSupportsDnssec == true' >/dev/null || fail "API does not report DNSSEC capability"
+  docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" exec -T app \
+    dnsmasq --test --conf-file=/data/harness/dnssec-nftset.conf >/dev/null || fail "feature-enabled daemon rejects capability fixture"
+elif [ "$DNSMASQ_VERSION" != distro ]; then
+  printf '%s' "$status" | jq -e '.dnsmasqSupportsDnssec == false' >/dev/null || fail "default upstream build unexpectedly reports DNSSEC"
+  if docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" exec -T app \
+    dnsmasq --test --conf-file=/data/harness/dnssec-nftset.conf >/dev/null 2>&1; then
+    fail "default build accepted a fixture requiring omitted compile capabilities"
+  fi
+fi
 if ! printf '%s' "$status" | jq -e \
   --arg managedHosts /data/zz-dnsmasq-webui.hosts \
   --arg startupAddress '/startup-overlay.smoke.test/192.0.2.61' \
@@ -234,16 +341,20 @@ if ! printf '%s' "$sources" | jq -e \
   fail "Hosts source inventory is incomplete or reports an inactive managed source"
 fi
 
-unified_hosts="$(get_json "/api/hosts/unified")"
-if ! printf '%s' "$unified_hosts" | jq -e \
-  'any(.[]; .sourceKind == "Managed" and .isActive == true and (.names | index("startup-host.smoke.test") != null))' >/dev/null; then
-  fail "unified Hosts endpoint does not contain the active managed host"
+if [ "$FRESH_MANAGED_HOSTS" != true ]; then
+  unified_hosts="$(get_json "/api/hosts/unified")"
+  if ! printf '%s' "$unified_hosts" | jq -e \
+    'any(.[]; .sourceKind == "Managed" and .isActive == true and (.names | index("startup-host.smoke.test") != null))' >/dev/null; then
+    fail "unified Hosts endpoint does not contain the active managed host"
+  fi
 fi
 
 docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" exec -T app \
   dnsmasq --test --conf-file=/data/dnsmasq-test.conf >/dev/null || fail "dnsmasq rejects the effective configuration"
 
 wait_for_dns_answer startup-overlay.smoke.test 192.0.2.61
-wait_for_dns_answer startup-host.smoke.test 192.0.2.62
+if [ "$FRESH_MANAGED_HOSTS" != true ]; then
+  wait_for_dns_answer startup-host.smoke.test 192.0.2.62
+fi
 
-echo "Smoke test passed: managed overlay is active in dnsmasq, config load order is correct, and Hosts sources are authoritative."
+echo "Smoke test passed: managed overlay is active in dnsmasq, config load order is correct, Hosts sources are authoritative, and the app process used umask $APP_UMASK."

@@ -1,8 +1,9 @@
 @namespace DnsmasqWebUI.Components.Dnsmasq.AppLogs
-@* App logs — live view via SignalR from ILogger *@
+@* App logs — live view through the interactive server's local log feed. *@
 @using DnsmasqWebUI.Models.Logs
-@using Microsoft.AspNetCore.SignalR.Client
-@inject NavigationManager Navigation
+@using DnsmasqWebUI.Infrastructure.Services.Logs.Abstractions
+@inject IAppLogsBuffer AppLogsBuffer
+@inject ILocalLogsFeed LocalLogsFeed
 @inject IJSRuntime JSRuntime
 @inject ILogger<AppLogsSection> Logger
 @implements IAsyncDisposable

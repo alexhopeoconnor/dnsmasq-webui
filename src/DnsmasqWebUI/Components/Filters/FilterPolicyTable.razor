@@ -27,7 +27,10 @@ else
                 <tbody>
                     @foreach (var row in Items)
                     {
-                        <tr @key="row.OccurrenceId">
+                        @* Occurrence IDs are scoped to an individual dnsmasq option. A policy
+                           category can contain several options, so use the projected row ID for
+                           a sibling-unique render key. *@
+                        <tr @key="row.Id">
                             <td class="small text-nowrap">@row.Title</td>
                             <td>
                                 <div class="filters-policy-table__summary" title="@row.Summary">@row.Summary</div>

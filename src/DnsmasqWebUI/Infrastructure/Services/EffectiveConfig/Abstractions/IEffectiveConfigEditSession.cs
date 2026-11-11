@@ -12,4 +12,7 @@ public interface IEffectiveConfigEditSession : IApplicationScopedService
 
     IEffectiveConfigDraft Draft { get; }
     IEffectiveConfigUiState Ui { get; }
+
+    /// <summary>Defers Changed until a synchronous group of edits finishes. Do not hold across await.</summary>
+    IDisposable BeginUpdate();
 }

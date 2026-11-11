@@ -27,7 +27,7 @@ This will:
 - **Pin dnsmasq version:** `./scripts/prepare-test-mount.sh --dnsmasq-version 2.91 --build`
 - **Use distro package:** `./scripts/prepare-test-mount.sh --dnsmasq-version distro --build`
 - **Prepare mount only (no start):** `./scripts/prepare-test-mount.sh --prepare-only`  
-  Then start manually with the version printed by the script: `TESTDATA_MOUNT=./testdata-mount DNSMASQ_VERSION=<resolved-version> docker compose -f docker-compose.test.yml up -d [--build]`
+  This performs no Docker or network calls. Then start manually with the requested version printed by the script: `TESTDATA_MOUNT=./testdata-mount DNSMASQ_VERSION=<requested-version> docker compose -f docker-compose.test.yml up -d [--build]`
 - **Preserve mount (e.g. keep leases and managed config):** default; also use `./scripts/prepare-test-mount.sh --no-build` for a quick up without rebuilding images.
 - **Drop managed conf/hosts only (keep leases):** `./scripts/prepare-test-mount.sh --reset-managed` (often combined with `--build`).
 
@@ -36,10 +36,22 @@ App is at **http://localhost:8080**. Main config path in the container is `/data
 ### Isolated end-to-end smoke test
 
 ```bash
-./scripts/smoke-test-harness.sh
+./scripts/smoke-test-harness.sh --dnsmasq-version 2.91
+./scripts/smoke-test-harness.sh --dnsmasq-version 2.93 --dnsmasq-features dnssec-nftset
+./scripts/smoke-test-harness.sh --app-umask 0077 --fresh-managed-hosts
 ```
 
 This uses a separate Compose project and a fresh temporary mount, so it does not stop or alter the normal harness. It seeds a managed config and hosts overlay before dnsmasq starts, then proves the app's startup apply command made both records resolvable. It also verifies the API's config include order and authoritative Hosts source inventory. Use `--keep` to retain the project and mount for debugging.
+
+`--app-umask 0077` applies the restrictive umask to the container application process, not merely to the invoking shell. Pair it with `--fresh-managed-hosts` to prove startup creates a daemon-readable `0644` managed Hosts file. The harness accepts mounts only inside this checkout, `/tmp`, or `/var/tmp`; it never operates on the ordinary mount from an isolated test.
+
+### Browser acceptance
+
+```bash
+./scripts/run-browser-tests.sh --dnsmasq-version 2.93
+```
+
+The standalone Playwright project is intentionally outside the normal solution test run. The runner owns a unique `/tmp/dnsmasq-webui-smoke.*` mount and Compose project, rejects `TESTDATA_MOUNT`, tests direct and authenticated `/dns/` proxy paths, and preserves diagnostics in `artifacts/browser/`.
 
 ### Stop the harness
 
@@ -60,7 +72,7 @@ Stops the harness and deletes the contents of `testdata-mount/` so the next run 
 ### Custom paths
 
 - `--source DIR` — Source to sync from (default: `testdata`)
-- `--mount DIR` — Mount directory (default: `testdata-mount`). The script exports `TESTDATA_MOUNT=./DIR` when you use `--mount`, so compose uses it.
+- `--mount DIR` — Mount directory (default: `testdata-mount`). The script exports `TESTDATA_MOUNT=./DIR` when you use `--mount`, so compose uses it. For clear/tidy safety it must be inside this checkout, `/tmp`, or `/var/tmp`.
 - `--dnsmasq-version V` — Dnsmasq version for the harness image: `latest` (default), `distro`, or an exact upstream version like `2.91`.
 - `--reset-managed` — After sync, delete `*dnsmasq-webui*.conf` and `*dnsmasq-webui*.hosts` under the mount so the app recreates them.
 - `--no-cache-build` — Force a fresh image build with `docker compose build --pull --no-cache` before start.
@@ -85,7 +97,11 @@ From the repo root:
 dotnet test
 ```
 
-Build only: `dotnet build`
+Build only: `dotnet build`. Verify checked-in dependency locks with `dotnet restore --locked-mode`.
+
+Delivery regressions: `./scripts/test-shell.sh` (temporary files and mocked service commands only).
+
+CI includes pinned 2.91/2.93, explicit DNSSEC/nftset capabilities, and distro minimum-version enforcement. A manual workflow run additionally resolves latest upstream. The release job verifies all four packaged runtime architectures through the side-effect-free `--version` command before attaching archives.
 
 ## Test data
 

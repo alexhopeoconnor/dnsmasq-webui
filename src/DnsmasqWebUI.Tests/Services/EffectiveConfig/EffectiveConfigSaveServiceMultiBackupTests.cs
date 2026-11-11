@@ -1,4 +1,6 @@
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config;
+using DnsmasqWebUI.Infrastructure.Services.Common.Files;
+using System.Runtime.Versioning;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Hosts.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Reload.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Validation.Abstractions;
@@ -22,6 +24,7 @@ namespace DnsmasqWebUI.Tests.Services.EffectiveConfig;
 /// <summary>
 /// Tests for multi-file backup/restore and managed-hosts-only save.
 /// </summary>
+[SupportedOSPlatform("linux")]
 public class EffectiveConfigSaveServiceMultiBackupTests
 {
     [Fact]
@@ -151,6 +154,7 @@ public class EffectiveConfigSaveServiceMultiBackupTests
             Assert.Equal(DnsmasqManagedTargetKind.ManagedHosts, result.Backups[0].Kind);
             Assert.Equal(managedHostsPath, result.Backups[0].TargetPath);
             Assert.True(File.Exists(result.Backups[0].BackupPath));
+            Assert.True(File.Exists(result.Backups[0].MetadataPath));
             Assert.Single(writtenEntries);
             Assert.Equal(2, writtenEntries[0].Count);
             Assert.Equal(1, reload.ReloadCalls);
@@ -179,11 +183,13 @@ public class EffectiveConfigSaveServiceMultiBackupTests
         File.WriteAllText(target2, "original2");
         File.WriteAllText(backup1, "restored1");
         File.WriteAllText(backup2, "restored2");
+        var metadata1 = await CreateMetadataManifestAsync(target1);
+        var metadata2 = await CreateMetadataManifestAsync(target2);
 
         var backups = new List<DnsmasqManagedBackup>
         {
-            new(DnsmasqManagedTargetKind.ManagedConfig, target1, backup1),
-            new(DnsmasqManagedTargetKind.ManagedHosts, target2, backup2)
+            new(DnsmasqManagedTargetKind.ManagedConfig, target1, backup1, MetadataPath: metadata1),
+            new(DnsmasqManagedTargetKind.ManagedHosts, target2, backup2, MetadataPath: metadata2)
         };
 
         var options = Options.Create(new DnsmasqOptions { MainConfigPath = mainPath, ManagedFileName = "x.conf" });
@@ -219,6 +225,317 @@ public class EffectiveConfigSaveServiceMultiBackupTests
             if (Directory.Exists(dir))
                 Directory.Delete(dir, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task RestoreAsync_WhenBackupFailsValidation_RestoresTheStateThatExistedBeforeRestore()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "dnsmasq-restore-validation-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var mainPath = Path.Combine(dir, "dnsmasq.conf");
+        var target = Path.Combine(dir, "target.conf");
+        var backup = Path.Combine(dir, "backup.snapshot");
+        File.WriteAllText(mainPath, "port=53\n");
+        File.WriteAllText(target, "before-restore\n");
+        var originalMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
+        File.SetUnixFileMode(target, originalMode);
+        File.WriteAllText(backup, "invalid-candidate\n");
+        var metadata = await CreateMetadataManifestAsync(target);
+
+        var options = Options.Create(new DnsmasqOptions { MainConfigPath = mainPath, ManagedFileName = "managed.conf" });
+        var cache = new ConfigSetCache(options, NullLogger<ConfigSetCache>.Instance);
+        var setService = new DnsmasqConfigSetService(cache);
+        try
+        {
+            var reload = new StubReloadService(success: true);
+            var service = new EffectiveConfigSaveService(
+                setService,
+                new StubConfigService(),
+                cache,
+                new StubHostsFileService(),
+                new StubValidationService(success: false),
+                new EffectiveConfigSemanticValidationService(new OptionSemanticValidator(Array.Empty<IOptionSemanticHandler>())),
+                reload,
+                new StubVersionService(CreateSupportedVersionInfo()),
+                NullLogger<EffectiveConfigSaveService>.Instance);
+
+            var result = await service.RestoreAsync([new DnsmasqManagedBackup(
+                DnsmasqManagedTargetKind.ManagedConfig, target, backup, MetadataPath: metadata)]);
+
+            Assert.False(result.Restored);
+            Assert.True(result.RolledBack);
+            Assert.False(result.ManualRecoveryRequired);
+            Assert.Equal("before-restore\n", File.ReadAllText(target));
+            Assert.Equal(originalMode, File.GetUnixFileMode(target));
+            Assert.Equal(0, reload.RestartCalls);
+        }
+        finally
+        {
+            cache.Dispose();
+            if (Directory.Exists(dir))
+                Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task RestoreAsync_WhenApplyFails_RestoresTheStateThatExistedBeforeRestore()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "dnsmasq-restore-apply-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var mainPath = Path.Combine(dir, "dnsmasq.conf");
+        var target = Path.Combine(dir, "target.conf");
+        var backup = Path.Combine(dir, "backup.snapshot");
+        File.WriteAllText(mainPath, "port=53\n");
+        File.WriteAllText(target, "before-restore\n");
+        var originalMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
+        File.SetUnixFileMode(target, originalMode);
+        File.WriteAllText(backup, "candidate\n");
+        var metadata = await CreateMetadataManifestAsync(target);
+
+        var options = Options.Create(new DnsmasqOptions { MainConfigPath = mainPath, ManagedFileName = "managed.conf" });
+        var cache = new ConfigSetCache(options, NullLogger<ConfigSetCache>.Instance);
+        var setService = new DnsmasqConfigSetService(cache);
+        try
+        {
+            var reload = new StubReloadService(success: false);
+            var service = new EffectiveConfigSaveService(
+                setService,
+                new StubConfigService(),
+                cache,
+                new StubHostsFileService(),
+                new StubValidationService(success: true),
+                new EffectiveConfigSemanticValidationService(new OptionSemanticValidator(Array.Empty<IOptionSemanticHandler>())),
+                reload,
+                new StubVersionService(CreateSupportedVersionInfo()),
+                NullLogger<EffectiveConfigSaveService>.Instance);
+
+            var result = await service.RestoreAsync([new DnsmasqManagedBackup(
+                DnsmasqManagedTargetKind.ManagedConfig, target, backup, MetadataPath: metadata)]);
+
+            Assert.False(result.Restored);
+            Assert.True(result.RolledBack);
+            Assert.True(result.ManualRecoveryRequired);
+            Assert.Equal("before-restore\n", File.ReadAllText(target));
+            Assert.Equal(originalMode, File.GetUnixFileMode(target));
+            // The first restart applies the candidate; the second tries to apply the recovered state.
+            Assert.Equal(2, reload.RestartCalls);
+        }
+        finally
+        {
+            cache.Dispose();
+            if (Directory.Exists(dir))
+                Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task RestoreAsync_WhenSnapshotTargetDidNotExist_RemovesTheFileCreatedByTheSave()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "dnsmasq-restore-absent-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var mainPath = Path.Combine(dir, "dnsmasq.conf");
+        var target = Path.Combine(dir, "created.hosts");
+        File.WriteAllText(mainPath, "port=53\n");
+        File.WriteAllText(target, "192.0.2.10 staged-host\n");
+
+        var options = Options.Create(new DnsmasqOptions { MainConfigPath = mainPath, ManagedFileName = "managed.conf" });
+        var cache = new ConfigSetCache(options, NullLogger<ConfigSetCache>.Instance);
+        var setService = new DnsmasqConfigSetService(cache);
+        try
+        {
+            var reload = new StubReloadService(success: true);
+            var service = new EffectiveConfigSaveService(
+                setService,
+                new StubConfigService(),
+                cache,
+                new StubHostsFileService(),
+                new StubValidationService(success: true),
+                new EffectiveConfigSemanticValidationService(new OptionSemanticValidator(Array.Empty<IOptionSemanticHandler>())),
+                reload,
+                new StubVersionService(CreateSupportedVersionInfo()),
+                NullLogger<EffectiveConfigSaveService>.Instance);
+
+            var result = await service.RestoreAsync(
+            [
+                new DnsmasqManagedBackup(
+                    DnsmasqManagedTargetKind.ManagedHosts,
+                    target,
+                    BackupPath: "",
+                    TargetExisted: false)
+            ]);
+
+            Assert.True(result.Restored);
+            Assert.True(result.Reloaded);
+            Assert.False(File.Exists(target));
+            Assert.Equal(1, reload.ReloadCalls);
+        }
+        finally
+        {
+            cache.Dispose();
+            if (Directory.Exists(dir))
+                Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task RestoreAsync_UsesOriginalTargetManifest_NotBackupFileMetadata()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "dnsmasq-restore-metadata-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var mainPath = Path.Combine(dir, "dnsmasq.conf");
+        var target = Path.Combine(dir, "managed.hosts");
+        var backup = Path.Combine(dir, "managed.hosts.snapshot");
+        File.WriteAllText(mainPath, "port=53\n");
+        File.WriteAllText(target, "before-save\n");
+        var originalMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
+        File.SetUnixFileMode(target, originalMode);
+        var metadata = await CreateMetadataManifestAsync(target);
+        File.WriteAllText(backup, "from-backup\n");
+        File.SetUnixFileMode(backup, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+
+        // Simulate the state after a save: content and mode are both no longer the originals.
+        File.WriteAllText(target, "after-save\n");
+        File.SetUnixFileMode(target, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+
+        var options = Options.Create(new DnsmasqOptions { MainConfigPath = mainPath, ManagedFileName = "managed.conf" });
+        using var cache = new ConfigSetCache(options, NullLogger<ConfigSetCache>.Instance);
+        var service = new EffectiveConfigSaveService(
+            new DnsmasqConfigSetService(cache),
+            new StubConfigService(),
+            cache,
+            new StubHostsFileService(),
+            new StubValidationService(success: true),
+            new EffectiveConfigSemanticValidationService(new OptionSemanticValidator(Array.Empty<IOptionSemanticHandler>())),
+            new StubReloadService(success: true),
+            new StubVersionService(CreateSupportedVersionInfo()),
+            NullLogger<EffectiveConfigSaveService>.Instance);
+
+        try
+        {
+            var result = await service.RestoreAsync(
+            [
+                new DnsmasqManagedBackup(
+                    DnsmasqManagedTargetKind.ManagedHosts,
+                    target,
+                    backup,
+                    MetadataPath: metadata)
+            ]);
+
+            Assert.True(result.Restored);
+            Assert.Equal("from-backup\n", File.ReadAllText(target));
+            Assert.Equal(originalMode, File.GetUnixFileMode(target));
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+                Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task RestoreAsync_WhenMetadataManifestIsMissing_RefusesBeforeTargetMutation()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "dnsmasq-restore-missing-manifest-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var mainPath = Path.Combine(dir, "dnsmasq.conf");
+        var target = Path.Combine(dir, "managed.hosts");
+        var backup = Path.Combine(dir, "managed.hosts.snapshot");
+        File.WriteAllText(mainPath, "port=53\n");
+        File.WriteAllText(target, "current-state\n");
+        File.WriteAllText(backup, "backup-state\n");
+
+        var options = Options.Create(new DnsmasqOptions { MainConfigPath = mainPath, ManagedFileName = "managed.conf" });
+        using var cache = new ConfigSetCache(options, NullLogger<ConfigSetCache>.Instance);
+        var reload = new StubReloadService(success: true);
+        var service = new EffectiveConfigSaveService(
+            new DnsmasqConfigSetService(cache),
+            new StubConfigService(),
+            cache,
+            new StubHostsFileService(),
+            new StubValidationService(success: true),
+            new EffectiveConfigSemanticValidationService(new OptionSemanticValidator(Array.Empty<IOptionSemanticHandler>())),
+            reload,
+            new StubVersionService(CreateSupportedVersionInfo()),
+            NullLogger<EffectiveConfigSaveService>.Instance);
+
+        try
+        {
+            var result = await service.RestoreAsync(
+            [
+                new DnsmasqManagedBackup(DnsmasqManagedTargetKind.ManagedHosts, target, backup)
+            ]);
+
+            Assert.False(result.Restored);
+            Assert.Contains("metadata is missing", result.UserMessage, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal("current-state\n", File.ReadAllText(target));
+            Assert.Equal(0, reload.Calls);
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+                Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task RestoreAsync_WhenMetadataManifestIsMalformed_RefusesBeforeTargetMutation()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "dnsmasq-restore-malformed-manifest-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var mainPath = Path.Combine(dir, "dnsmasq.conf");
+        var target = Path.Combine(dir, "managed.hosts");
+        var backup = Path.Combine(dir, "managed.hosts.snapshot");
+        var metadata = Path.Combine(dir, "managed.hosts.metadata.json");
+        File.WriteAllText(mainPath, "port=53\n");
+        File.WriteAllText(target, "current-state\n");
+        File.WriteAllText(backup, "backup-state\n");
+        File.WriteAllText(metadata, "not JSON");
+
+        var options = Options.Create(new DnsmasqOptions { MainConfigPath = mainPath, ManagedFileName = "managed.conf" });
+        using var cache = new ConfigSetCache(options, NullLogger<ConfigSetCache>.Instance);
+        var reload = new StubReloadService(success: true);
+        var service = new EffectiveConfigSaveService(
+            new DnsmasqConfigSetService(cache),
+            new StubConfigService(),
+            cache,
+            new StubHostsFileService(),
+            new StubValidationService(success: true),
+            new EffectiveConfigSemanticValidationService(new OptionSemanticValidator(Array.Empty<IOptionSemanticHandler>())),
+            reload,
+            new StubVersionService(CreateSupportedVersionInfo()),
+            NullLogger<EffectiveConfigSaveService>.Instance);
+
+        try
+        {
+            var result = await service.RestoreAsync(
+            [
+                new DnsmasqManagedBackup(
+                    DnsmasqManagedTargetKind.ManagedHosts,
+                    target,
+                    backup,
+                    MetadataPath: metadata)
+            ]);
+
+            Assert.False(result.Restored);
+            Assert.Contains("could not be verified safely", result.UserMessage, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal("current-state\n", File.ReadAllText(target));
+            Assert.Equal(0, reload.Calls);
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+                Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static async Task<string> CreateMetadataManifestAsync(string target)
+    {
+        var snapshot = await AtomicFileWriter.CaptureSnapshotAsync(target);
+        Assert.True(snapshot.Existed);
+        Assert.NotNull(snapshot.Metadata);
+        var path = target + ".metadata.json";
+        await AtomicFileWriter.WriteMetadataManifestAsync(path, snapshot.Metadata!);
+        return path;
     }
 
     private static DnsmasqVersionInfo CreateSupportedVersionInfo()
@@ -283,6 +600,7 @@ public class EffectiveConfigSaveServiceMultiBackupTests
         public bool ReloadCommandConfigured { get; }
         public int RestartCalls { get; private set; }
         public int ReloadCalls { get; private set; }
+        public int Calls => RestartCalls + ReloadCalls;
 
         public Task<ReloadResult> ReloadAsync(CancellationToken ct = default) =>
             RunReloadAsync();

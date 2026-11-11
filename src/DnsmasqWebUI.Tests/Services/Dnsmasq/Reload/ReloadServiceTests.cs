@@ -1,4 +1,5 @@
 using DnsmasqWebUI.Infrastructure.Services.Common.Process.Abstractions;
+using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Apply;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Reload;
 using DnsmasqWebUI.Models.Config;
 using DnsmasqWebUI.Models.Contracts;
@@ -13,14 +14,15 @@ public sealed class ReloadServiceTests
     public async Task RestartAsync_WhenOnlyReloadCommandIsConfigured_DoesNotFallBackToReloadCommand()
     {
         var runner = new RecordingProcessRunner();
-        var service = new ReloadService(
+        var executor = new DnsmasqApplyCommandExecutor(
             runner,
             Options.Create(new DnsmasqOptions
             {
                 ReloadCommand = "pkill -HUP -x dnsmasq",
                 RestartCommand = null
             }),
-            NullLogger<ReloadService>.Instance);
+            NullLogger<DnsmasqApplyCommandExecutor>.Instance);
+        var service = new ReloadService(new DnsmasqOperationCoordinator(), executor);
 
         var restart = await service.RestartAsync();
 
@@ -39,14 +41,15 @@ public sealed class ReloadServiceTests
     public async Task ReloadAsync_WhenOnlyRestartCommandIsConfigured_DoesNotMisreportAFullRestartAsReload()
     {
         var runner = new RecordingProcessRunner();
-        var service = new ReloadService(
+        var executor = new DnsmasqApplyCommandExecutor(
             runner,
             Options.Create(new DnsmasqOptions
             {
                 ReloadCommand = null,
                 RestartCommand = "systemctl restart dnsmasq"
             }),
-            NullLogger<ReloadService>.Instance);
+            NullLogger<DnsmasqApplyCommandExecutor>.Instance);
+        var service = new ReloadService(new DnsmasqOperationCoordinator(), executor);
 
         var reload = await service.ReloadAsync();
 

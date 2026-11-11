@@ -1,4 +1,4 @@
-using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Leases.Abstractions;
+using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Queries.Abstractions;
 using DnsmasqWebUI.Models.Dhcp;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
@@ -9,14 +9,12 @@ namespace DnsmasqWebUI.Controllers;
 [Route("api/[controller]")]
 public class LeasesController : ControllerBase
 {
-    private readonly ILeasesFileService _leasesService;
-    private readonly ILeasesCache _cache;
+    private readonly ILeasesQueryService _leasesQueryService;
     private readonly ILogger<LeasesController> _logger;
 
-    public LeasesController(ILeasesFileService leasesService, ILeasesCache cache, ILogger<LeasesController> logger)
+    public LeasesController(ILeasesQueryService leasesQueryService, ILogger<LeasesController> logger)
     {
-        _leasesService = leasesService;
-        _cache = cache;
+        _leasesQueryService = leasesQueryService;
         _logger = logger;
     }
 
@@ -26,14 +24,7 @@ public class LeasesController : ControllerBase
         try
         {
             _logger.LogDebug("Get leases, refresh={Refresh}", refresh);
-            if (refresh)
-                _cache.Invalidate();
-            var (available, entries) = await _leasesService.TryReadAsync(ct);
-            if (!available)
-                return Ok(new LeasesResult(false, null, "Leases not configured."));
-            if (entries == null)
-                return Ok(new LeasesResult(true, Array.Empty<LeaseEntry>(), "Leases file not readable."));
-            return Ok(new LeasesResult(true, entries, null));
+            return Ok(await _leasesQueryService.GetAsync(refresh, ct));
         }
         catch (Exception ex)
         {

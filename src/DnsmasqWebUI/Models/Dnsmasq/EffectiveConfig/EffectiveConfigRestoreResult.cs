@@ -19,6 +19,12 @@ public record EffectiveConfigRestoreResult(
     /// </summary>
     public bool Reloaded { get; init; }
 
+    /// <summary>True when a failed restore was reverted to the state that existed just before it started.</summary>
+    public bool RolledBack { get; init; }
+
+    /// <summary>True when automatic recovery could not restore and apply a known-good state.</summary>
+    public bool ManualRecoveryRequired { get; init; }
+
     /// <summary>True when either the required restart or the hosts-only reload completed.</summary>
     public bool Applied => Restarted || Reloaded;
 }

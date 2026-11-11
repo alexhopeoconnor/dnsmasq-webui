@@ -1,4 +1,6 @@
 using System.Linq;
+using DnsmasqWebUI.Infrastructure.Services.Common.Files;
+using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Apply.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig.Metadata;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Hosts.Abstractions;
@@ -6,17 +8,15 @@ using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Reload.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Validation.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Version.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig.Abstractions;
+using DnsmasqWebUI.Models.Config;
 using DnsmasqWebUI.Models.Dnsmasq.EffectiveConfig;
+using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Logging;
 
 namespace DnsmasqWebUI.Infrastructure.Services.EffectiveConfig;
 
 public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
 {
-    // EffectiveConfigSaveService is scoped to a Blazor circuit. The lock must therefore be
-    // process-wide so two browser circuits cannot interleave writes, validation, and reload.
-    private static readonly SemaphoreSlim SaveLock = new(1, 1);
-
     private readonly IDnsmasqConfigSetService _configSetService;
     private readonly IDnsmasqConfigService _configService;
     private readonly IConfigSetCache _configSetCache;
@@ -25,6 +25,9 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
     private readonly IConfigValidationService _validationService;
     private readonly IEffectiveConfigSemanticValidationService _semanticValidationService;
     private readonly IReloadService _reloadService;
+    private readonly IDnsmasqOperationCoordinator? _operationCoordinator;
+    private readonly IDnsmasqApplyCommandExecutor? _applyCommandExecutor;
+    private readonly TimeSpan _recoveryTimeout;
     private readonly IDnsmasqVersionService _versionService;
     private readonly ILogger<EffectiveConfigSaveService> _logger;
 
@@ -38,7 +41,10 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
         IReloadService reloadService,
         IDnsmasqVersionService versionService,
         ILogger<EffectiveConfigSaveService> logger,
-        IHostsCache? hostsCache = null)
+        IHostsCache? hostsCache = null,
+        IDnsmasqOperationCoordinator? operationCoordinator = null,
+        IDnsmasqApplyCommandExecutor? applyCommandExecutor = null,
+        IOptions<DnsmasqOptions>? options = null)
     {
         _configSetService = configSetService;
         _configService = configService;
@@ -48,6 +54,9 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
         _validationService = validationService;
         _semanticValidationService = semanticValidationService;
         _reloadService = reloadService;
+        _operationCoordinator = operationCoordinator;
+        _applyCommandExecutor = applyCommandExecutor;
+        _recoveryTimeout = options?.Value.RecoveryTimeout ?? TimeSpan.FromSeconds(30);
         _versionService = versionService;
         _logger = logger;
     }
@@ -60,15 +69,9 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
         if (changes.Count == 0)
             return EffectiveConfigSaveResult.NoChanges();
 
-        await SaveLock.WaitAsync(ct);
-        try
-        {
-            return await SaveCoreAsync(changes, ct);
-        }
-        finally
-        {
-            SaveLock.Release();
-        }
+        return _operationCoordinator == null
+            ? await SaveCoreAsync(changes, ct)
+            : await _operationCoordinator.ExecuteAsync(operationCt => SaveCoreAsync(changes, operationCt), ct);
     }
 
     private async Task<EffectiveConfigSaveResult> SaveCoreAsync(
@@ -155,8 +158,8 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
         // dnsmasq does not re-read .conf includes on SIGHUP. A managed option write therefore
         // must have a real restart available before we create backups or modify disk. Hosts-only
         // edits can use ReloadCommand; when that is absent, a configured restart is also safe.
-        var applyWithRestart = plan.OptionChanges.Count > 0 || !_reloadService.ReloadCommandConfigured;
-        if (plan.OptionChanges.Count > 0 && !_reloadService.RestartCommandConfigured)
+        var applyWithRestart = plan.OptionChanges.Count > 0 || !ReloadCommandConfigured;
+        if (plan.OptionChanges.Count > 0 && !RestartCommandConfigured)
         {
             const string message =
                 "Cannot save dnsmasq configuration changes: Dnsmasq:RestartCommand must be configured " +
@@ -166,7 +169,7 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
         }
 
         if (plan.OptionChanges.Count == 0 && plan.ManagedHostsChange != null &&
-            !_reloadService.ReloadCommandConfigured && !_reloadService.RestartCommandConfigured)
+            !ReloadCommandConfigured && !RestartCommandConfigured)
         {
             const string message =
                 "Cannot save managed Hosts changes: configure Dnsmasq:ReloadCommand, or Dnsmasq:RestartCommand, " +
@@ -175,12 +178,21 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
             return Fail(Array.Empty<DnsmasqManagedBackup>(), EffectiveConfigSaveResult.ErrorCodes.ApplyCommandRequired, message);
         }
 
-        // Keep enough information to restore a target which did not exist before this save.
-        // Backups alone cannot represent that state because there is no file to copy.
-        var originalTargets = plan.Targets
-            .Select(target => new OriginalTargetState(target, File.Exists(target.TargetPath)))
-            .ToList();
-        var backups = CreateBackups(originalTargets.Where(x => x.Existed).Select(x => x.Target).ToList());
+        IReadOnlyList<OriginalTargetState> originalTargets;
+        IReadOnlyList<DnsmasqManagedBackup> backups;
+        try
+        {
+            // Capture every target, including a hosts file that a managed-config write can
+            // create implicitly. Snapshots include original metadata as well as bytes.
+            originalTargets = await CaptureOriginalTargetsAsync(plan.Targets, ct);
+            backups = await CreateBackupsAsync(originalTargets, ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Could not create a complete pre-write snapshot");
+            return Fail(Array.Empty<DnsmasqManagedBackup>(), EffectiveConfigSaveResult.ErrorCodes.WriteFailed,
+                $"Save was not started because a safe file snapshot could not be created. {ex.Message}");
+        }
 
         try
         {
@@ -198,7 +210,7 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to write effective config or managed hosts");
-            var rollback = TryRestoreOriginalTargets(originalTargets, backups);
+            var rollback = await RestoreOriginalTargetsAsync(originalTargets);
             _configSetCache.Invalidate();
             _hostsCache?.Invalidate();
             return new EffectiveConfigSaveResult(
@@ -217,15 +229,48 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
                     ? $"Save failed and partial changes were restored automatically. {ex.Message}"
                     : $"Save failed and automatic rollback also failed: {rollback.Error} Original error: {ex.Message}")
             {
-                RolledBack = rollback.Success
+                RolledBack = rollback.Success,
+                PreviousDaemonStateRecovered = rollback.Success,
+                ManualRecoveryRequired = !rollback.Success
             };
         }
 
-        var validateResult = await _validationService.ValidateAsync(ct);
+        ConfigValidationResult validateResult;
+        try
+        {
+            validateResult = await _validationService.ValidateAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Validation could not complete after files were written");
+            var rollback = await RestoreOriginalTargetsAsync(originalTargets);
+            _configSetCache.Invalidate();
+            _hostsCache?.Invalidate();
+            return new EffectiveConfigSaveResult(
+                backups,
+                Saved: !rollback.Success,
+                Validated: false,
+                ValidationExitCode: -1,
+                ValidationStdOut: null,
+                ValidationStdErr: ex.Message,
+                Restarted: false,
+                RestartExitCode: -1,
+                RestartStdOut: null,
+                RestartStdErr: null,
+                ErrorCode: EffectiveConfigSaveResult.ErrorCodes.ValidateFailed,
+                UserMessage: rollback.Success
+                    ? "Validation could not complete. Changes were restored automatically."
+                    : $"Validation could not complete and automatic rollback also failed: {rollback.Error}")
+            {
+                RolledBack = rollback.Success,
+                PreviousDaemonStateRecovered = rollback.Success,
+                ManualRecoveryRequired = !rollback.Success
+            };
+        }
         if (!validateResult.Success)
         {
             _logger.LogWarning("Changes saved but validation failed: exit {ExitCode}, stderr: {Stderr}", validateResult.ExitCode, validateResult.StdErr);
-            var rollback = TryRestoreOriginalTargets(originalTargets, backups);
+            var rollback = await RestoreOriginalTargetsAsync(originalTargets);
             _configSetCache.Invalidate();
             _hostsCache?.Invalidate();
             return new EffectiveConfigSaveResult(
@@ -244,11 +289,48 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
                     ? "Validation failed. Changes were restored automatically; your draft is still available to correct."
                     : $"Saved, but validation failed and automatic rollback also failed: {rollback.Error}")
             {
-                RolledBack = rollback.Success
+                RolledBack = rollback.Success,
+                PreviousDaemonStateRecovered = rollback.Success,
+                ManualRecoveryRequired = !rollback.Success
             };
         }
 
-        var applyResult = await ApplyDnsmasqAsync(applyWithRestart, ct);
+        ReloadResult applyResult;
+        try
+        {
+            applyResult = await ApplyDnsmasqAsync(applyWithRestart, ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Dnsmasq apply command could not complete after files were written");
+            var rollback = await RestoreOriginalTargetsAsync(originalTargets);
+            _configSetCache.Invalidate();
+            _hostsCache?.Invalidate();
+            var rollbackApply = rollback.Success ? await ApplyDnsmasqForRecoveryAsync(applyWithRestart) : null;
+            var fullyRecovered = rollback.Success && rollbackApply is { Success: true };
+            return new EffectiveConfigSaveResult(
+                backups,
+                Saved: !rollback.Success,
+                Validated: true,
+                ValidationExitCode: 0,
+                ValidationStdOut: validateResult.StdOut,
+                ValidationStdErr: validateResult.StdErr,
+                Restarted: false,
+                RestartExitCode: -1,
+                RestartStdOut: null,
+                RestartStdErr: AppendRollbackStatus(ex.Message, rollback, rollbackApply, applyWithRestart),
+                ErrorCode: applyWithRestart
+                    ? EffectiveConfigSaveResult.ErrorCodes.RestartFailed
+                    : EffectiveConfigSaveResult.ErrorCodes.ReloadFailed,
+                UserMessage: rollback.Success
+                    ? "Dnsmasq apply failed. Changes were restored automatically."
+                    : $"Dnsmasq apply failed and automatic rollback also failed: {rollback.Error}")
+            {
+                RolledBack = rollback.Success,
+                PreviousDaemonStateRecovered = fullyRecovered,
+                ManualRecoveryRequired = !fullyRecovered
+            };
+        }
         if (!applyResult.Success)
         {
             var operation = applyWithRestart ? "restart" : "reload";
@@ -257,14 +339,15 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
                 operation,
                 applyResult.ExitCode,
                 applyResult.StdErr);
-            var rollback = TryRestoreOriginalTargets(originalTargets, backups);
+            var rollback = await RestoreOriginalTargetsAsync(originalTargets);
             _configSetCache.Invalidate();
             _hostsCache?.Invalidate();
 
             ReloadResult? rollbackApply = null;
             if (rollback.Success)
-                rollbackApply = await ApplyDnsmasqAsync(applyWithRestart, ct);
+                rollbackApply = await ApplyDnsmasqForRecoveryAsync(applyWithRestart);
 
+            var fullyRecovered = rollback.Success && rollbackApply is { Success: true };
             return new EffectiveConfigSaveResult(
                 backups,
                 Saved: !rollback.Success,
@@ -283,7 +366,9 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
                     ? $"Dnsmasq {operation} failed. Changes were restored automatically; your draft is still available to correct."
                     : $"Saved and validated, but dnsmasq {operation} failed and automatic rollback also failed: {rollback.Error}")
             {
-                RolledBack = rollback.Success
+                RolledBack = rollback.Success,
+                PreviousDaemonStateRecovered = fullyRecovered,
+                ManualRecoveryRequired = !fullyRecovered
             };
         }
 
@@ -312,15 +397,9 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
         IReadOnlyList<DnsmasqManagedBackup> backups,
         CancellationToken ct = default)
     {
-        await SaveLock.WaitAsync(ct);
-        try
-        {
-            return await RestoreCoreAsync(backups, ct);
-        }
-        finally
-        {
-            SaveLock.Release();
-        }
+        return _operationCoordinator == null
+            ? await RestoreCoreAsync(backups, ct)
+            : await _operationCoordinator.ExecuteAsync(operationCt => RestoreCoreAsync(backups, operationCt), ct);
     }
 
     private async Task<EffectiveConfigRestoreResult> RestoreCoreAsync(
@@ -334,20 +413,42 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
                 false, false, -1, null, "No backups available.");
         }
 
-        foreach (var backup in backups)
+        if (backups.GroupBy(backup => Path.GetFullPath(backup.TargetPath), StringComparer.Ordinal).Any(group => group.Count() > 1))
+            return new EffectiveConfigRestoreResult(false, false, -1, null, "A restore request contains the same target more than once.");
+
+        var restoreSnapshots = new Dictionary<string, FileSnapshot>(StringComparer.Ordinal);
+        IReadOnlyList<OriginalTargetState> currentTargets;
+        try
         {
-            if (!File.Exists(backup.BackupPath))
+            foreach (var backup in backups.Where(backup => backup.TargetExisted))
             {
-                _logger.LogWarning("Restore skipped: backup file not found: {Path}", backup.BackupPath);
-                return new EffectiveConfigRestoreResult(
-                    false, false, -1, null, $"Backup file not found: {backup.BackupPath}");
+                if (string.IsNullOrWhiteSpace(backup.BackupPath))
+                    return new EffectiveConfigRestoreResult(false, false, -1, null, $"Backup is missing for {backup.TargetPath}.");
+                if (string.IsNullOrWhiteSpace(backup.MetadataPath))
+                    return new EffectiveConfigRestoreResult(false, false, -1, null,
+                        $"Backup metadata is missing for {backup.TargetPath}; refusing to restore with backup-file permissions.");
+
+                var contentSnapshot = await AtomicFileWriter.CaptureSnapshotAsync(backup.BackupPath, ct);
+                if (!contentSnapshot.Existed || contentSnapshot.Content is null)
+                    return new EffectiveConfigRestoreResult(false, false, -1, null, $"Backup file not found: {backup.BackupPath}");
+                var targetMetadata = await AtomicFileWriter.ReadMetadataManifestAsync(backup.MetadataPath, ct);
+                var targetPath = Path.GetFullPath(backup.TargetPath);
+                restoreSnapshots[targetPath] = new FileSnapshot(targetPath, true, contentSnapshot.Content, targetMetadata);
             }
+
+            currentTargets = await CaptureOriginalTargetsAsync(
+                backups.Select(backup => new DnsmasqManagedWriteTarget(backup.Kind, backup.TargetPath)), ct);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Restore preflight failed");
+            return new EffectiveConfigRestoreResult(false, false, -1, ex.Message, "Restore was not started because its files could not be verified safely.");
         }
 
         // A managed .conf backup changes dnsmasq configuration, so it has the same full-restart
         // requirement as a normal option save. A hosts-only backup may use the lightweight reload.
         var restoreIncludesConfig = backups.Any(b => b.Kind == DnsmasqManagedTargetKind.ManagedConfig);
-        if (restoreIncludesConfig && !_reloadService.RestartCommandConfigured)
+        if (restoreIncludesConfig && !RestartCommandConfigured)
         {
             const string message =
                 "Cannot restore managed dnsmasq configuration: Dnsmasq:RestartCommand must be configured " +
@@ -356,7 +457,7 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
             return new EffectiveConfigRestoreResult(false, false, -1, message, message);
         }
 
-        if (!restoreIncludesConfig && !_reloadService.ReloadCommandConfigured && !_reloadService.RestartCommandConfigured)
+        if (!restoreIncludesConfig && !ReloadCommandConfigured && !RestartCommandConfigured)
         {
             const string message =
                 "Cannot restore managed Hosts data: configure Dnsmasq:ReloadCommand or Dnsmasq:RestartCommand " +
@@ -365,28 +466,103 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
             return new EffectiveConfigRestoreResult(false, false, -1, message, message);
         }
 
-        var restoreWithRestart = restoreIncludesConfig || !_reloadService.ReloadCommandConfigured;
+        var restoreWithRestart = restoreIncludesConfig || !ReloadCommandConfigured;
 
-        foreach (var backup in backups)
+        try
         {
-            var dir = Path.GetDirectoryName(backup.TargetPath);
-            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                Directory.CreateDirectory(dir);
-            File.Copy(backup.BackupPath, backup.TargetPath, overwrite: true);
-            _logger.LogInformation("Restored {Kind} from backup: {BackupPath} -> {TargetPath}", backup.Kind, backup.BackupPath, backup.TargetPath);
+            foreach (var backup in backups)
+            {
+                if (backup.TargetExisted)
+                {
+                    var replacement = restoreSnapshots[Path.GetFullPath(backup.TargetPath)];
+                    await AtomicFileWriter.RestoreSnapshotAsync(replacement, ct);
+                    _logger.LogInformation("Restored {Kind} from backup: {BackupPath} -> {TargetPath}", backup.Kind, backup.BackupPath, backup.TargetPath);
+                }
+                else
+                {
+                    await AtomicFileWriter.RestoreSnapshotAsync(
+                        new FileSnapshot(Path.GetFullPath(backup.TargetPath), false, null, null), ct);
+                    _logger.LogInformation("Removed {Kind} created after the snapshot: {TargetPath}", backup.Kind, backup.TargetPath);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            var rollback = await RestoreOriginalTargetsAsync(currentTargets);
+            return new EffectiveConfigRestoreResult(
+                false,
+                false,
+                -1,
+                ex.Message,
+                rollback.Success
+                    ? "Restore failed and the state immediately before restore was recovered."
+                    : $"Restore failed and the pre-restore state could not be fully recovered: {rollback.Error}")
+            {
+                RolledBack = rollback.Success,
+                ManualRecoveryRequired = !rollback.Success
+            };
         }
 
         _configSetCache.Invalidate();
         _hostsCache?.Invalidate();
 
+        ConfigValidationResult validation;
+        try
+        {
+            validation = await _validationService.ValidateAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            var rollback = await RestoreOriginalTargetsAsync(currentTargets);
+            return new EffectiveConfigRestoreResult(false, false, -1, ex.Message,
+                rollback.Success
+                    ? "The backup could not be validated; the state immediately before restore was recovered."
+                    : $"The backup could not be validated and the pre-restore state could not be fully recovered: {rollback.Error}")
+            {
+                RolledBack = rollback.Success,
+                ManualRecoveryRequired = !rollback.Success
+            };
+        }
+
+        if (!validation.Success)
+        {
+            var rollback = await RestoreOriginalTargetsAsync(currentTargets);
+            return new EffectiveConfigRestoreResult(false, false, validation.ExitCode, validation.StdErr,
+                rollback.Success
+                    ? "The backup failed validation; the state immediately before restore was recovered."
+                    : $"The backup failed validation and the pre-restore state could not be fully recovered: {rollback.Error}")
+            {
+                RolledBack = rollback.Success,
+                ManualRecoveryRequired = !rollback.Success
+            };
+        }
+
         var applyResult = await ApplyDnsmasqAsync(restoreWithRestart, ct);
         var restoreOperation = restoreWithRestart ? "restart" : "reload";
         if (!applyResult.Success)
+        {
             _logger.LogWarning(
-                "Restore completed but dnsmasq {Operation} command failed: exit {ExitCode}, stderr: {Stderr}",
+                "Restore apply failed: dnsmasq {Operation} command exited {ExitCode}: {Stderr}",
                 restoreOperation,
                 applyResult.ExitCode,
                 applyResult.StdErr);
+
+            var rollback = await RestoreOriginalTargetsAsync(currentTargets);
+            var rollbackApply = rollback.Success ? await ApplyDnsmasqForRecoveryAsync(restoreWithRestart) : null;
+            var recovered = rollback.Success && rollbackApply is { Success: true };
+            return new EffectiveConfigRestoreResult(
+                false,
+                false,
+                applyResult.ExitCode,
+                AppendRollbackStatus(applyResult.StdErr, rollback, rollbackApply, restoreWithRestart),
+                recovered
+                    ? $"Dnsmasq {restoreOperation} failed; the state immediately before restore was recovered."
+                    : $"Dnsmasq {restoreOperation} failed and recovery needs attention.")
+            {
+                RolledBack = rollback.Success,
+                ManualRecoveryRequired = !recovered
+            };
+        }
 
         return new EffectiveConfigRestoreResult(
             Restored: true,
@@ -395,8 +571,8 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
             RestartStdErr: applyResult.StdErr,
             UserMessage: applyResult.Success
                 ? restoreWithRestart
-                    ? "Backups restored and dnsmasq restarted."
-                    : "Backups restored and dnsmasq reloaded."
+                    ? "Backups restored, validated, and dnsmasq restarted."
+                    : "Backups restored, validated, and dnsmasq reloaded."
                 : $"Backups restored, but the dnsmasq {restoreOperation} command failed.")
         {
             Reloaded = !restoreWithRestart && applyResult.Success
@@ -457,66 +633,97 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
         return new DnsmasqSaveWritePlan(optionChanges, hostsChange, targets);
     }
 
-    private static IReadOnlyList<DnsmasqManagedBackup> CreateBackups(IReadOnlyList<DnsmasqManagedWriteTarget> targets)
+    private static async Task<IReadOnlyList<OriginalTargetState>> CaptureOriginalTargetsAsync(
+        IEnumerable<DnsmasqManagedWriteTarget> targets,
+        CancellationToken ct)
+    {
+        var result = new List<OriginalTargetState>();
+        foreach (var target in targets)
+        {
+            var path = Path.GetFullPath(target.TargetPath);
+            var snapshot = await AtomicFileWriter.CaptureSnapshotAsync(path, ct);
+            result.Add(new OriginalTargetState(target with { TargetPath = path }, snapshot));
+        }
+        return result;
+    }
+
+    private static async Task<IReadOnlyList<DnsmasqManagedBackup>> CreateBackupsAsync(
+        IReadOnlyList<OriginalTargetState> originals,
+        CancellationToken ct)
     {
         var list = new List<DnsmasqManagedBackup>();
         var timestamp = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss");
-        foreach (var target in targets)
+        foreach (var original in originals)
         {
-            if (!File.Exists(target.TargetPath))
+            if (!original.Snapshot.Existed)
+            {
+                list.Add(new DnsmasqManagedBackup(original.Target.Kind, original.Target.TargetPath, "", TargetExisted: false));
                 continue;
-            var backupPath = $"{target.TargetPath}.bak.{timestamp}.{Guid.NewGuid():N}";
-            var dir = Path.GetDirectoryName(backupPath);
-            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                Directory.CreateDirectory(dir);
-            File.Copy(target.TargetPath, backupPath, overwrite: false);
-            list.Add(new DnsmasqManagedBackup(target.Kind, target.TargetPath, backupPath));
+            }
+
+            // dnsmasq conf-dir discovery is non-recursive and ignores dot-prefixed direct
+            // entries. Keep backups in a hidden child and use non-.conf filenames so they can
+            // never become a managed include even when the target lives in a conf-dir.
+            var directory = Path.Combine(Path.GetDirectoryName(original.Target.TargetPath)!, ".dnsmasq-webui-backups");
+            AtomicFileWriter.EnsurePrivateDirectory(directory);
+            var backupPath = Path.Combine(
+                directory,
+                $"{timestamp}-{original.Target.Kind}-{Guid.NewGuid():N}.snapshot");
+            var metadataPath = backupPath + ".metadata.json";
+            // The content backup retains its own safe metadata, while the adjacent manifest
+            // records the original target metadata. Restore must use the latter: backup files
+            // are storage artifacts and must never dictate target permissions or ownership.
+            await AtomicFileWriter.RestoreSnapshotAsync(original.Snapshot with { Path = backupPath }, ct);
+            await AtomicFileWriter.WriteMetadataManifestAsync(metadataPath, original.Snapshot.Metadata!, ct);
+            list.Add(new DnsmasqManagedBackup(
+                original.Target.Kind,
+                original.Target.TargetPath,
+                backupPath,
+                MetadataPath: metadataPath));
         }
         return list;
     }
 
+    private bool RestartCommandConfigured => _applyCommandExecutor?.RestartCommandConfigured ?? _reloadService.RestartCommandConfigured;
+
+    private bool ReloadCommandConfigured => _applyCommandExecutor?.ReloadCommandConfigured ?? _reloadService.ReloadCommandConfigured;
+
     private Task<ReloadResult> ApplyDnsmasqAsync(bool restart, CancellationToken ct) =>
-        restart ? _reloadService.RestartAsync(ct) : _reloadService.ReloadAsync(ct);
+        _applyCommandExecutor != null
+            ? restart ? _applyCommandExecutor.RestartAsync(ct) : _applyCommandExecutor.ReloadAsync(ct)
+            : restart ? _reloadService.RestartAsync(ct) : _reloadService.ReloadAsync(ct);
+
+    private async Task<ReloadResult> ApplyDnsmasqForRecoveryAsync(bool restart)
+    {
+        using var recovery = new CancellationTokenSource(_recoveryTimeout);
+        return await ApplyDnsmasqAsync(restart, recovery.Token);
+    }
 
     /// <summary>
-    /// Restores all targets to exactly the state observed before a save. Targets created by
-    /// the failed save are removed; targets that existed are copied back from their backup.
+    /// Restores every target observed before a transaction, using a fresh bounded recovery token
+    /// rather than a caller token which may already be cancelled. All targets are attempted so a
+    /// single error never hides other recovery work.
     /// </summary>
-    private (bool Success, string? Error) TryRestoreOriginalTargets(
-        IReadOnlyList<OriginalTargetState> originalTargets,
-        IReadOnlyList<DnsmasqManagedBackup> backups)
+    private async Task<(bool Success, string? Error)> RestoreOriginalTargetsAsync(
+        IReadOnlyList<OriginalTargetState> originalTargets)
     {
-        try
+        using var recovery = new CancellationTokenSource(_recoveryTimeout);
+        var errors = new List<string>();
+        foreach (var original in originalTargets)
         {
-            var backupsByTarget = backups.ToDictionary(x => x.TargetPath, StringComparer.Ordinal);
-            foreach (var original in originalTargets)
+            try
             {
-                if (!original.Existed)
-                {
-                    if (File.Exists(original.Target.TargetPath))
-                    {
-                        File.Delete(original.Target.TargetPath);
-                        _logger.LogInformation("Rolled back newly-created {Kind}: {TargetPath}", original.Target.Kind, original.Target.TargetPath);
-                    }
-                    continue;
-                }
-
-                if (!backupsByTarget.TryGetValue(original.Target.TargetPath, out var backup) || !File.Exists(backup.BackupPath))
-                    return (false, $"Backup is unavailable for {original.Target.TargetPath}.");
-
-                var directory = Path.GetDirectoryName(original.Target.TargetPath);
-                if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
-                    Directory.CreateDirectory(directory);
-                File.Copy(backup.BackupPath, original.Target.TargetPath, overwrite: true);
-                _logger.LogInformation("Rolled back {Kind}: {BackupPath} -> {TargetPath}", original.Target.Kind, backup.BackupPath, original.Target.TargetPath);
+                await AtomicFileWriter.RestoreSnapshotAsync(original.Snapshot, recovery.Token);
+                _logger.LogInformation("Restored {Kind} to its pre-transaction snapshot: {TargetPath}", original.Target.Kind, original.Target.TargetPath);
             }
-            return (true, null);
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Could not restore {Kind} to its pre-transaction snapshot: {TargetPath}", original.Target.Kind, original.Target.TargetPath);
+                errors.Add($"{original.Target.TargetPath}: {ex.Message}");
+            }
         }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Automatic rollback failed");
-            return (false, ex.Message);
-        }
+
+        return errors.Count == 0 ? (true, null) : (false, string.Join("; ", errors));
     }
 
     private static string? AppendRollbackStatus(
@@ -539,5 +746,5 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
 
     private static string GetApplyOperation(bool restart) => restart ? "restart" : "reload";
 
-    private sealed record OriginalTargetState(DnsmasqManagedWriteTarget Target, bool Existed);
+    private sealed record OriginalTargetState(DnsmasqManagedWriteTarget Target, FileSnapshot Snapshot);
 }

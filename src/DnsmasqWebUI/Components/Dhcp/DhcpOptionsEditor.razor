@@ -1,0 +1,194 @@
+@inject IEffectiveConfigPageEditor PageEditor
+@inject IEffectiveMultiValueProjectionService MultiValueProjection
+
+<section class="page-section">
+    <h2 class="page-section-title">DHCP options</h2>
+    <p class="text-muted small">Quick presets append to the draft. Full option lists and validation live under <strong>Effective configuration</strong>.</p>
+    <LocalUnsavedInputBoundary Active="@_dirty" ResetKey="@_resetKey">
+        <div class="btn-group btn-group-sm mb-3" role="group">
+            <button type="button" class="btn @(_useForce ? "btn-outline-primary" : "btn-primary")" @onclick="() => SetForce(false)">dhcp-option</button>
+            <button type="button" class="btn @(_useForce ? "btn-primary" : "btn-outline-primary")" @onclick="() => SetForce(true)">dhcp-option-force</button>
+        </div>
+        <div class="row g-2 align-items-end mb-3">
+            <div class="col-md-3">
+                <label class="form-label small mb-0">Preset</label>
+                <select class="form-select form-select-sm" @bind="_presetKey">
+                    @foreach (var preset in DhcpOptionPresets.All)
+                    {
+                        <option value="@preset.Key">@preset.Label</option>
+                    }
+                </select>
+            </div>
+            <div class="col-md-4">
+                <label class="form-label small mb-0">Prefix (optional, e.g. tag:guest)</label>
+                <input class="form-control form-control-sm" placeholder="tag:guest" @bind="_prefix" @bind:event="oninput" @bind:after="UpdateDirtyFromInputs" />
+            </div>
+            <div class="col-md-3">
+                <label class="form-label small mb-0">Values (comma-separated)</label>
+                <input class="form-control form-control-sm" placeholder="192.168.1.1" @bind="_values" @bind:event="oninput" @bind:after="UpdateDirtyFromInputs" />
+            </div>
+            <div class="col-md-2">
+                <button type="button" class="btn btn-sm btn-primary w-100" @onclick="AppendFromPreset">Add</button>
+            </div>
+        </div>
+        <label class="form-label small">Custom raw line (advanced)</label>
+        <div class="input-group input-group-sm mb-3">
+            <input class="form-control font-monospace" placeholder="option:router,192.168.1.1" @bind="_customRaw" @bind:event="oninput" @bind:after="UpdateDirtyFromInputs" />
+            <button type="button" class="btn btn-outline-primary" @onclick="AppendCustom">Append</button>
+        </div>
+    </LocalUnsavedInputBoundary>
+    <ul class="list-group">
+        @foreach (var occurrence in CurrentOccurrences)
+        {
+            <li class="list-group-item d-flex justify-content-between align-items-start gap-2">
+                <div class="flex-grow-1">
+                    <code class="small text-break">@occurrence.Value</code>
+                    <div class="small text-muted" title="@occurrence.DisplaySourcePath">Source: @(occurrence.DisplaySourceLabel ?? (occurrence.IsDraftOnly ? "staged" : "unknown"))</div>
+                </div>
+                @if (occurrence.IsEditable)
+                {
+                    <button type="button" class="btn btn-sm btn-outline-danger flex-shrink-0" @onclick="() => Remove(occurrence)">Remove</button>
+                }
+                else
+                {
+                    <StatusBadge Kind="StatusBadgeKind.ReadOnly" Text="read-only" />
+                }
+            </li>
+        }
+    </ul>
+</section>
+
+@code {
+    [Parameter, EditorRequired] public DnsmasqServiceStatus Status { get; set; } = default!;
+
+    private bool _useForce;
+    private string _presetKey = "router";
+    private string _prefix = "";
+    private string _values = "192.168.1.1";
+    private string _customRaw = "";
+    private bool _dirty;
+    private int _resetKey;
+
+    private EffectiveConfigFieldRef OptionField =>
+        PageEditor.Field(EffectiveConfigSections.SectionDhcp, DnsmasqConfKeys.DhcpOption);
+
+    private EffectiveConfigFieldRef ForceField =>
+        PageEditor.Field(EffectiveConfigSections.SectionDhcp, DnsmasqConfKeys.DhcpOptionForce);
+
+    private EffectiveConfigFieldRef CurrentField => _useForce ? ForceField : OptionField;
+
+    private IReadOnlyList<ProjectedMultiValueOccurrence> CurrentOccurrences =>
+        ProjectOccurrences(_useForce
+            ? Status.EffectiveConfigSources?.DhcpOptionForceLines
+            : Status.EffectiveConfigSources?.DhcpOptionLines);
+
+    private IReadOnlyList<ProjectedMultiValueOccurrence> ProjectOccurrences(IReadOnlyList<ValueWithSource>? baseline)
+    {
+        var values = PageEditor.GetEffectiveMultiValues(Status, CurrentField);
+        var projected = MultiValueProjection.Project(values, baseline, Status.ManagedFilePath);
+        if (baseline == null)
+            return projected;
+
+        return projected.Select(item => IsAmbiguousAfterDuplicateRemoval(item, values, baseline)
+            ? item with
+            {
+                IsEditable = false,
+                DisplaySourceLabel = "ambiguous source (read-only)",
+                DisplaySourcePath = null
+            }
+            : item).ToList();
+    }
+
+    private static bool IsAmbiguousAfterDuplicateRemoval(
+        ProjectedMultiValueOccurrence item,
+        IReadOnlyList<string> currentValues,
+        IReadOnlyList<ValueWithSource> baseline)
+    {
+        var sameValue = baseline.Where(value => string.Equals(value.Value, item.Value, StringComparison.Ordinal)).ToList();
+        if (sameValue.Count < 2)
+            return false;
+        var hasReadOnly = sameValue.Any(value => value.Source?.IsReadOnly == true);
+        var hasEditable = sameValue.Any(value => value.Source?.IsReadOnly != true);
+        return hasReadOnly && hasEditable &&
+               currentValues.Count(value => string.Equals(value, item.Value, StringComparison.Ordinal)) < sameValue.Count;
+    }
+
+    private bool TryResolveEditableOccurrence(
+        ProjectedMultiValueOccurrence occurrence,
+        out List<string> values,
+        out int effectiveIndex)
+    {
+        values = PageEditor.GetEffectiveMultiValues(Status, CurrentField).ToList();
+        effectiveIndex = -1;
+        if (!occurrence.IsEditable)
+            return false;
+
+        var baseline = _useForce
+            ? Status.EffectiveConfigSources?.DhcpOptionForceLines
+            : Status.EffectiveConfigSources?.DhcpOptionLines;
+        var matched = ProjectOccurrences(baseline).FirstOrDefault(item =>
+            string.Equals(item.OccurrenceId, occurrence.OccurrenceId, StringComparison.Ordinal) &&
+            string.Equals(item.Value, occurrence.Value, StringComparison.Ordinal));
+        if (matched == null || !matched.IsEditable ||
+            matched.EffectiveIndex < 0 || matched.EffectiveIndex >= values.Count)
+            return false;
+
+        effectiveIndex = matched.EffectiveIndex;
+        return true;
+    }
+
+    private void SetForce(bool force) => _useForce = force;
+
+    private void UpdateDirtyFromInputs()
+    {
+        _dirty = !string.IsNullOrWhiteSpace(_prefix)
+            || !string.IsNullOrWhiteSpace(_customRaw)
+            || !string.Equals(_values, "192.168.1.1", StringComparison.Ordinal);
+    }
+
+    private void ClearDirty()
+    {
+        _dirty = false;
+        _resetKey++;
+    }
+
+    private void AppendFromPreset()
+    {
+        var preset = DhcpOptionPresets.All.FirstOrDefault(item => item.Key == _presetKey) ?? DhcpOptionPresets.All[0];
+        var prefixes = string.IsNullOrWhiteSpace(_prefix)
+            ? Array.Empty<string>()
+            : _prefix.Split(',').Select(value => value.Trim()).Where(value => value.Length > 0).ToArray();
+        var values = string.IsNullOrWhiteSpace(_values)
+            ? preset.DefaultValues.ToList()
+            : _values.Split(',').Select(value => value.Trim()).Where(value => value.Length > 0).ToList();
+        var draft = new DhcpOptionDraft
+        {
+            PrefixTokens = prefixes,
+            Selector = preset.Selector,
+            ValueTokens = values
+        };
+        PageEditor.AppendMultiValue(Status, CurrentField, draft.ToRaw());
+        PageEditor.Activate(CurrentField);
+        ClearDirty();
+    }
+
+    private void AppendCustom()
+    {
+        if (string.IsNullOrWhiteSpace(_customRaw))
+            return;
+
+        PageEditor.AppendMultiValue(Status, CurrentField, _customRaw.Trim());
+        PageEditor.Activate(CurrentField);
+        _customRaw = "";
+        ClearDirty();
+    }
+
+    private void Remove(ProjectedMultiValueOccurrence occurrence)
+    {
+        if (!TryResolveEditableOccurrence(occurrence, out var values, out var index))
+            return;
+
+        values.RemoveAt(index);
+        PageEditor.ReplaceMultiValues(Status, CurrentField, values);
+    }
+}

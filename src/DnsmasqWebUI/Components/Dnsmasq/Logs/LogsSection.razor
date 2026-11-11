@@ -1,8 +1,9 @@
 @namespace DnsmasqWebUI.Components.Dnsmasq.Logs
-@* Recent logs — live view via SignalR from LogsCommand; client polls at interval, server pushes deltas *@
+@* Recent logs — local server feed from LogsCommand; polling is a resynchronization fallback. *@
 @using DnsmasqWebUI.Models.Logs
-@using Microsoft.AspNetCore.SignalR.Client
-@inject NavigationManager Navigation
+@using DnsmasqWebUI.Infrastructure.Services.Logs.Abstractions
+@inject ILogsService LogsService
+@inject ILocalLogsFeed LocalLogsFeed
 @inject IJSRuntime JSRuntime
 @inject ILogger<LogsSection> Logger
 @implements IAsyncDisposable

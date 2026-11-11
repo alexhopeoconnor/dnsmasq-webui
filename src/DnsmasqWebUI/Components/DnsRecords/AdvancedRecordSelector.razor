@@ -1,0 +1,63 @@
+@using DnsmasqWebUI.Infrastructure.Services.UI.UnsavedWork.Abstractions
+@inject IUnsavedWorkRegistry UnsavedWork
+@implements IDisposable
+
+<div class="mb-2 d-flex flex-wrap gap-1">
+    <span class="small text-muted align-self-center me-1">Add:</span>
+    <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => AddCommonAsync(DnsRecordFamily.Cname)">CNAME</button>
+    <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => AddCommonAsync(DnsRecordFamily.HostRecord)">host-record</button>
+    <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => AddCommonAsync(DnsRecordFamily.Txt)">TXT</button>
+    <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => AddCommonAsync(DnsRecordFamily.Ptr)">PTR</button>
+    <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => AddCommonAsync(DnsRecordFamily.Mx)">MX</button>
+    <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => AddCommonAsync(DnsRecordFamily.Srv)">SRV</button>
+    <label for="advanced-record-type" class="visually-hidden">Advanced record type</label>
+    <select id="advanced-record-type" class="form-select form-select-sm w-auto" value="@_selectedOption" @onchange="SelectAdvanced">
+        <option value="">Choose advanced type…</option>
+        @foreach (var template in DnsRecordAdvancedTemplates.All)
+        {
+            <option value="@template.OptionName">@template.Title</option>
+        }
+    </select>
+    <button type="button" class="btn btn-sm btn-outline-secondary"
+            disabled="@string.IsNullOrEmpty(_selectedOption)" @onclick="AddSelectedAsync">Add advanced record</button>
+</div>
+
+@code {
+    [Parameter, EditorRequired] public EventCallback<DnsRecordFamily> OnAddCommon { get; set; }
+    [Parameter, EditorRequired] public EventCallback<string> OnAddAdvanced { get; set; }
+
+    private string _selectedOption = "";
+    private ILocalUnsavedWorkRegistration? _registration;
+
+    protected override void OnInitialized() => _registration = UnsavedWork.RegisterLocalEditor();
+
+    private void SelectAdvanced(ChangeEventArgs args)
+    {
+        _selectedOption = args.Value?.ToString() ?? "";
+        _registration?.SetDirty(!string.IsNullOrEmpty(_selectedOption));
+    }
+
+    private async Task AddCommonAsync(DnsRecordFamily family)
+    {
+        _selectedOption = "";
+        _registration?.SetDirty(false);
+        await OnAddCommon.InvokeAsync(family);
+    }
+
+    private async Task AddSelectedAsync()
+    {
+        if (string.IsNullOrEmpty(_selectedOption))
+            return;
+
+        var selected = _selectedOption;
+        _selectedOption = "";
+        _registration?.SetDirty(false);
+        await OnAddAdvanced.InvokeAsync(selected);
+    }
+
+    public void Dispose()
+    {
+        _registration?.Dispose();
+        _registration = null;
+    }
+}

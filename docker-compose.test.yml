@@ -16,6 +16,7 @@ services:
       context: .
       args:
         DNSMASQ_VERSION: ${DNSMASQ_VERSION:-latest}
+        DNSMASQ_FEATURES: ${DNSMASQ_FEATURES:-default}
     ports:
       # The app remains reachable to other containers; only the developer's
       # browser needs a host port, so do not publish the test harness to the LAN.
@@ -29,11 +30,14 @@ services:
     cap_add:
       - NET_ADMIN
     environment:
+      # Opt-in harness-only process umask; entrypoint validates and applies it before exec dotnet.
+      DNSMASQ_WEBUI_TEST_UMASK: ${DNSMASQ_WEBUI_TEST_UMASK:-}
       DNSMASQ_CONF: ${TEST_DNSMASQ_CONF:-/data/dnsmasq-test.conf}
       Dnsmasq__MainConfigPath: ${TEST_DNSMASQ_CONF:-/data/dnsmasq-test.conf}
       Dnsmasq__ManagedFileName: zz-dnsmasq-webui.conf
-      # No systemd in container: restart by killing and re-running dnsmasq (same as entrypoint.sh). Config path must match DNSMASQ_CONF/MainConfigPath.
-      Dnsmasq__RestartCommand: "pkill -x dnsmasq || true; sleep 1; dnsmasq --test --conf-file=${TEST_DNSMASQ_CONF:-/data/dnsmasq-test.conf} && dnsmasq --conf-file=${TEST_DNSMASQ_CONF:-/data/dnsmasq-test.conf}"
+      # No systemd in the container. This helper waits for the old listener to release before
+      # launching dnsmasq again; a fixed sleep can intermittently race a previous daemon.
+      Dnsmasq__RestartCommand: "/app/restart-dnsmasq.sh"
       Dnsmasq__ReloadCommand: "pkill -HUP -x dnsmasq"
       Dnsmasq__StatusCommand: "pgrep -x dnsmasq"
       # Simulated systemctl status + real logs (dnsmasq logs to /data/dnsmasq.log via log-facility in dnsmasq-test.conf)
@@ -41,6 +45,13 @@ services:
       Dnsmasq__LogsCommand: "tail -n 100 /data/dnsmasq.log 2>/dev/null || echo '(no log file yet)'"
       # Persist runtime log level across container restarts
       RuntimeOverrides__FilePath: "/data/appsettings.Overrides.json"
+      # Browser proxy fixture: public /dns is stripped before forwarding, while the
+      # application retains it in generated links and the Blazor circuit endpoint.
+      Application__PathBase: ${DNSMASQ_WEBUI_TEST_PATH_BASE:-}
+      # Narrow browser-fixture hook. It is inert unless the container is explicitly Testing and
+      # this path is set; the runner arms it by creating the one-shot marker inside /data.
+      ASPNETCORE_ENVIRONMENT: ${DNSMASQ_WEBUI_TEST_ENVIRONMENT:-Production}
+      BrowserTesting__StatusLoadFailureMarkerPath: ${DNSMASQ_WEBUI_BROWSER_STATUS_FAULT_MARKER:-}
     volumes:
       - ${TESTDATA_MOUNT:-./testdata-mount}:/data
     networks:

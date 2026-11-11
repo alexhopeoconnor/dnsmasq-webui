@@ -12,11 +12,18 @@ public sealed record DnsmasqManagedWriteTarget(
     DnsmasqManagedTargetKind Kind,
     string TargetPath);
 
-/// <summary>One backup created before write (target path + backup path).</summary>
+/// <summary>
+/// One snapshot retained before write. Missing targets are represented as a backup with
+/// <see cref="TargetExisted"/> false so a manual restore can remove a file created by the save.
+/// Existing targets have a private metadata manifest captured from the original target; restores
+/// use that manifest rather than permissions on the content-backup file.
+/// </summary>
 public sealed record DnsmasqManagedBackup(
     DnsmasqManagedTargetKind Kind,
     string TargetPath,
-    string BackupPath);
+    string BackupPath,
+    bool TargetExisted = true,
+    string? MetadataPath = null);
 
 /// <summary>Plan built from pending changes: which option changes, hosts change, and which targets to back up and write.</summary>
 public sealed record DnsmasqSaveWritePlan(

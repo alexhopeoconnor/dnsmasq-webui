@@ -12,8 +12,11 @@ internal sealed class ProcessHandle : IProcessHandle
 {
     private const string TruncMsg = "\n\n(output truncated)\n";
     private static readonly TimeSpan StreamCloseWaitTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan GracefulTerminationTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ForcedTerminationTimeout = TimeSpan.FromSeconds(3);
 
     private readonly System.Diagnostics.Process _process;
+    private readonly int _processGroupId;
     private readonly Channel<ProcessOutputLine> _channel;
     private readonly StringBuilder _stdout = new();
     private readonly StringBuilder _stderr = new();
@@ -23,15 +26,24 @@ internal sealed class ProcessHandle : IProcessHandle
     private readonly object _gate = new();
     private readonly TaskCompletionSource _stdoutClosed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _stderrClosed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _processExited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Task<bool>? _terminationTask;
 
-    public ProcessHandle(System.Diagnostics.Process process, Channel<ProcessOutputLine> channel, int? maxOutputChars, ILogger? logger)
+    public ProcessHandle(System.Diagnostics.Process process, int processGroupId, Channel<ProcessOutputLine> channel, int? maxOutputChars, ILogger? logger)
     {
         _process = process;
+        _processGroupId = processGroupId;
         _channel = channel;
         _maxOutputChars = maxOutputChars;
         _logger = logger;
 
+        // Process.WaitForExitAsync can wait behind redirected-pipe completion on some Linux
+        // paths. A background descendant deliberately keeps those pipes open, so use the
+        // leader's Exited signal as the command-completion boundary and drain pipes separately.
+        process.Exited += (_, _) => _processExited.TrySetResult();
         process.EnableRaisingEvents = true;
+        if (process.HasExited)
+            _processExited.TrySetResult();
         // Do not complete the channel in Exited: OutputDataReceived/ErrorDataReceived can fire after Exited
         // (see dotnet/runtime#18789). Complete only when both streams have closed (e.Data == null).
 
@@ -105,43 +117,67 @@ internal sealed class ProcessHandle : IProcessHandle
         {
             try
             {
-                await foreach (var _ in _channel.Reader.ReadAllAsync(ct)) { }
+                await foreach (var _ in _channel.Reader.ReadAllAsync()) { }
             }
             catch (OperationCanceledException) { }
-        }, ct);
+        });
 
         try
         {
-            await _process.WaitForExitAsync(exitToken);
+            await _processExited.Task.WaitAsync(exitToken);
         }
-        catch (OperationCanceledException) when (timeoutCts?.IsCancellationRequested == true && !ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
+            var timedOut = timeoutCts?.IsCancellationRequested == true && !ct.IsCancellationRequested;
             var timeoutSeconds = timeout?.TotalSeconds ?? 0;
-            _logger?.LogWarning("Command timed out after {Timeout}s", timeoutSeconds);
-            try { _process.Kill(); } catch { /* best effort */ }
+            if (timedOut)
+                _logger?.LogWarning("Command timed out after {Timeout}s", timeoutSeconds);
+            else
+                _logger?.LogInformation("Command cancellation requested; terminating owned process group {ProcessGroupId}", _processGroupId);
+
+            var cleanupCompleted = await TerminateOwnedProcessGroupAsync();
             await WaitForStreamsClosedAsync();
             CompleteChannelIfNeeded();
-            try { await drainTask; } catch (OperationCanceledException) { }
+            await drainTask;
             var err = _stderr.ToString();
             if (!string.IsNullOrEmpty(err)) err += "\n";
-            err += $"Command timed out after {timeoutSeconds} seconds.";
-            return new ProcessRunResult(null, _stdout.ToString(), err, true);
+            err += timedOut
+                ? $"Command timed out after {timeoutSeconds} seconds."
+                : "Command was cancelled.";
+            if (!cleanupCompleted)
+                err += " Owned process cleanup could not be confirmed.";
+            return new ProcessRunResult(
+                null,
+                _stdout.ToString(),
+                err,
+                TimedOut: timedOut,
+                Cancelled: !timedOut,
+                CleanupCompleted: cleanupCompleted);
         }
+
+        var exitCode = _process.HasExited ? _process.ExitCode : -1;
+        // The shell may have exited successfully after putting a child in the background.
+        // Do not report that as a fully-clean run while an owned child still survives.
+        // Do this before waiting on redirected streams: a surviving child can keep one of
+        // those pipes open and otherwise gets a grace period in which it could still mutate
+        // DNS state after its parent has reported success.
+        var normalCleanupCompleted = !LinuxProcessGroup.Exists(_processGroupId)
+            || await TerminateOwnedProcessGroupAsync();
 
         await WaitForStreamsClosedAsync();
         CompleteChannelIfNeeded();
-        try { await drainTask; } catch (OperationCanceledException) { }
-        var exitCode = _process.HasExited ? _process.ExitCode : -1;
+        await drainTask;
         _logger?.LogDebug("Command completed, exit code={ExitCode}", exitCode);
 
-        return new ProcessRunResult(exitCode, _stdout.ToString(), _stderr.ToString(), false);
+        return new ProcessRunResult(
+            exitCode,
+            _stdout.ToString(),
+            _stderr.ToString(),
+            TimedOut: false,
+            CleanupCompleted: normalCleanupCompleted);
     }
 
-    public Task KillAsync(CancellationToken ct = default)
-    {
-        try { _process.Kill(); } catch { /* best effort */ }
-        return Task.CompletedTask;
-    }
+    public async Task KillAsync(CancellationToken ct = default) => await TerminateOwnedProcessGroupAsync();
 
     public async ValueTask DisposeAsync()
     {
@@ -154,13 +190,75 @@ internal sealed class ProcessHandle : IProcessHandle
             }
         }
 
-        if (!_process.HasExited)
-        {
-            try { _process.Kill(); } catch { /* best effort */ }
-        }
+        await TerminateOwnedProcessGroupAsync();
 
         _process.Dispose();
-        await Task.CompletedTask;
+    }
+
+    private Task<bool> TerminateOwnedProcessGroupAsync()
+    {
+        lock (_gate)
+            return _terminationTask ??= TerminateOwnedProcessGroupCoreAsync();
+    }
+
+    private async Task<bool> TerminateOwnedProcessGroupCoreAsync()
+    {
+        // A normal completed process needs no cleanup.  If its group is already gone, that is
+        // equally successful.  We deliberately operate on the group while the leader identity
+        // is still known, rather than attempting a later PID-based cleanup.
+        if (!LinuxProcessGroup.Exists(_processGroupId))
+            return true;
+
+        try
+        {
+            LinuxProcessGroup.TryTerminate(_processGroupId);
+            if (await WaitForProcessGroupExitAsync(GracefulTerminationTimeout))
+                return true;
+
+            _logger?.LogWarning("Owned process group {ProcessGroupId} did not terminate gracefully; sending SIGKILL", _processGroupId);
+            LinuxProcessGroup.TryKill(_processGroupId);
+            if (await WaitForProcessGroupExitAsync(ForcedTerminationTimeout))
+                return true;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "Could not terminate owned process group {ProcessGroupId}", _processGroupId);
+            return false;
+        }
+
+        _logger?.LogError("Owned process group {ProcessGroupId} remained after bounded cleanup", _processGroupId);
+        return false;
+    }
+
+    private async Task<bool> WaitForProcessGroupExitAsync(TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        // Reap the group leader before probing the group. A zombie leader still answers
+        // kill(-pgid, 0), even though it cannot execute another write.
+        if (!_processExited.Task.IsCompleted)
+        {
+            var remaining = deadline - DateTime.UtcNow;
+            if (remaining > TimeSpan.Zero)
+            {
+                try
+                {
+                    await _processExited.Task.WaitAsync(remaining);
+                }
+                catch (TimeoutException)
+                {
+                    // A surviving leader is handled by the group probe and SIGKILL path.
+                }
+            }
+        }
+
+        while (LinuxProcessGroup.Exists(_processGroupId))
+        {
+            if (DateTime.UtcNow >= deadline)
+                return false;
+            await Task.Delay(TimeSpan.FromMilliseconds(25));
+        }
+
+        return true;
     }
 
     /// <summary>Wait for stdout/stderr async read streams to close so buffers are complete before we read them. Best practice: wait for both stream-close signals (e.Data == null) after process exit to avoid lost output (see e.g. dotnet/runtime#18789).</summary>

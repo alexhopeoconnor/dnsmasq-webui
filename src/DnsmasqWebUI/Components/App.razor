@@ -1,12 +1,13 @@
 @using System.Reflection
 @inject IOptions<ApplicationOptions> AppOptions
+@inject IHttpContextAccessor HttpContextAccessor
 <!DOCTYPE html>
 <html lang="en">
 
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <base href="/" />
+    <base href="@_baseHref" />
     <link rel="stylesheet" href="lib/bootstrap/dist/css/bootstrap.min.css?v=@_cacheBust" />
     <link rel="stylesheet" href="lib/bootstrap-icons/bootstrap-icons.min.css?v=@_cacheBust" />
     <link rel="stylesheet" href="app.css?v=@_cacheBust" />
@@ -22,7 +23,7 @@
 </head>
 
 <body>
-    <Routes @rendermode="InteractiveServer" />
+    <Routes @rendermode="new InteractiveServerRenderMode(prerender: false)" />
     <script src="js/copy-to-clipboard.js"></script>
     <script src="_framework/blazor.web.js"></script>
 </body>
@@ -32,4 +33,12 @@
     private static readonly string _cacheBust = typeof(App).Assembly
         .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0";
     private string? _appTitle => AppOptions?.Value?.EffectiveTitle;
+    private string _baseHref
+    {
+        get
+        {
+            var pathBase = HttpContextAccessor.HttpContext?.Request.PathBase.Value;
+            return string.IsNullOrWhiteSpace(pathBase) ? "/" : pathBase.TrimEnd('/') + "/";
+        }
+    }
 }

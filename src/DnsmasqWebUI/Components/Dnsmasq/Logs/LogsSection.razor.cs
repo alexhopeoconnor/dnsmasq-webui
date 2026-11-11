@@ -1,15 +1,15 @@
 using DnsmasqWebUI.Extensions.Interop;
+using DnsmasqWebUI.Infrastructure.Services.Logs.Abstractions;
 using DnsmasqWebUI.Models.Dnsmasq;
 using DnsmasqWebUI.Models.Logs;
 using Microsoft.AspNetCore.Components;
-using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.JSInterop;
 
 namespace DnsmasqWebUI.Components.Dnsmasq.Logs;
 
 /// <summary>
-/// Recent logs block: connects to LogsHub, polls at interval via RequestDnsmasqLogs,
-/// receives DnsmasqLogsUpdate pushes, updates DOM via JS interop.
+/// Recent dnsmasq logs for an interactive-server circuit. Updates are consumed from a local,
+/// per-circuit feed rather than by opening a second SignalR connection through the public URL.
 /// </summary>
 public partial class LogsSection : IAsyncDisposable
 {
@@ -19,26 +19,23 @@ public partial class LogsSection : IAsyncDisposable
     private bool _refreshing;
     private bool _justUpdated;
     private bool _logsContentReceived;
+    private bool _listening;
     private int _intervalSeconds;
-    private HubConnection? _hubConnection;
+    private ILocalLogsSubscription? _subscription;
+    private Task? _receiveTask;
     private IJSObjectReference? _logsJs;
     private Timer? _pollTimer;
     private Timer? _justUpdatedResetTimer;
     private readonly CancellationTokenSource _cts = new();
 
     [Parameter] public DnsmasqServiceStatus? Status { get; set; }
-
     [Parameter] public int RefreshIntervalSeconds { get; set; } = 15;
-
     [Parameter] public int LogsMaxLines { get; set; } = 500;
-
     [Parameter] public bool LogsAutoScroll { get; set; } = true;
-
     [Parameter] public EventCallback OnOpenSettings { get; set; }
 
     private object LogsOptions => new { maxLines = LogsMaxLines, autoScroll = LogsAutoScroll };
-
-    private string _initialPlaceholder => _hubConnection?.State == HubConnectionState.Connected ? "Waiting for logs…" : "Connecting…";
+    private string _initialPlaceholder => _listening ? "Waiting for logs…" : "Connecting…";
 
     protected override void OnParametersSet()
     {
@@ -54,15 +51,6 @@ public partial class LogsSection : IAsyncDisposable
         _intervalSeconds = RefreshIntervalSeconds;
         _status = Status;
 
-        var hubUri = new Uri(new Uri(Navigation.BaseUri), "hubs/logs").ToString();
-
-        _hubConnection = new HubConnectionBuilder()
-            .WithUrl(hubUri)
-            .WithAutomaticReconnect()
-            .Build();
-
-        _hubConnection.On<LogsUpdatePayload>("DnsmasqLogsUpdate", OnDnsmasqLogsUpdate);
-
         _logsJs = await JSRuntime.InvokeAsyncSafe<IJSObjectReference>("import", default, "./js/logs.js");
         if (_logsJs == null)
         {
@@ -70,10 +58,10 @@ public partial class LogsSection : IAsyncDisposable
             return;
         }
 
-        await _hubConnection.StartAsync(_cts.Token);
+        _subscription = LocalLogsFeed.Subscribe(LocalLogsStream.Dnsmasq);
+        _receiveTask = ReceiveUpdatesAsync(_subscription);
+        _listening = true;
         RestartPollTimer();
-
-        // Initial request
         await RequestRefreshAsync();
     }
 
@@ -87,27 +75,22 @@ public partial class LogsSection : IAsyncDisposable
             TimeSpan.FromSeconds(_intervalSeconds));
     }
 
-    private async Task PollTick()
-    {
-        if (_cts.Token.IsCancellationRequested || _hubConnection?.State != HubConnectionState.Connected)
-            return;
-        await RequestRefreshAsync();
-    }
+    private Task PollTick() => _cts.Token.IsCancellationRequested ? Task.CompletedTask : RequestRefreshAsync();
 
     private async Task RequestRefreshAsync()
     {
-        if (_hubConnection?.State != HubConnectionState.Connected)
+        if (_cts.Token.IsCancellationRequested || _logsJs == null)
             return;
         _refreshing = true;
         StateHasChanged();
         try
         {
-            await _hubConnection.InvokeAsync("RequestDnsmasqLogs", _cts.Token);
+            await LogsService.RunAndPushDnsmasqLogsAsync(_cts.Token);
         }
         catch (OperationCanceledException) { }
-        catch (Exception)
+        catch (Exception ex)
         {
-            // Don't overwrite on background refresh
+            Logger.LogDebug(ex, "Could not refresh dnsmasq logs for this circuit");
         }
         finally
         {
@@ -116,26 +99,39 @@ public partial class LogsSection : IAsyncDisposable
         }
     }
 
-    private async void OnDnsmasqLogsUpdate(LogsUpdatePayload payload)
+    private async Task ReceiveUpdatesAsync(ILocalLogsSubscription subscription)
     {
         try
         {
-            await InvokeAsync(async () =>
+            await foreach (var payload in subscription.ReadAllAsync(_cts.Token))
             {
-                if (_logsJs == null) return;
-                if (payload.Mode == "replace")
-                    await _logsJs.InvokeVoidAsyncSafe("replaceLogs", LogsPreId, payload.Content, LogsOptions);
-                else
-                    await _logsJs.InvokeVoidAsyncSafe("appendLogs", LogsPreId, payload.Content, LogsOptions);
-                _logsContentReceived = true;
-                SetJustUpdated();
-                StateHasChanged();
-            });
+                if (payload.Mode == "resync")
+                {
+                    await InvokeAsync(RequestRefreshAsync);
+                    continue;
+                }
+                await ApplyUpdateAsync(payload);
+            }
         }
-        catch (ObjectDisposedException) { /* Component disposed; ignore */ }
-        catch (InvalidOperationException) { /* Circuit disconnected; ignore */ }
-        catch (JSDisconnectedException) { /* Circuit gone before InvokeAsync completed */ }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (_cts.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "Dnsmasq log feed stopped unexpectedly");
+        }
     }
+
+    private Task ApplyUpdateAsync(LogsUpdatePayload payload) => InvokeAsync(async () =>
+    {
+        if (_logsJs == null) return;
+        if (payload.Mode == "replace")
+            await _logsJs.InvokeVoidAsyncSafe("replaceLogs", LogsPreId, payload.Content, LogsOptions);
+        else
+            await _logsJs.InvokeVoidAsyncSafe("appendLogs", LogsPreId, payload.Content, LogsOptions);
+        _logsContentReceived = true;
+        SetJustUpdated();
+        StateHasChanged();
+    });
 
     private void SetJustUpdated()
     {
@@ -158,12 +154,14 @@ public partial class LogsSection : IAsyncDisposable
         _pollTimer?.Dispose();
         _justUpdatedResetTimer?.Dispose();
         _cts.Cancel();
-        _cts.Dispose();
-        if (_hubConnection != null)
+        if (_subscription != null)
+            await _subscription.DisposeAsync();
+        if (_receiveTask != null)
         {
-            await _hubConnection.DisposeAsync();
-            _hubConnection = null;
+            try { await _receiveTask; }
+            catch (OperationCanceledException) { }
         }
+        _cts.Dispose();
         await _logsJs.DisposeAsyncSafe();
         _logsJs = null;
     }

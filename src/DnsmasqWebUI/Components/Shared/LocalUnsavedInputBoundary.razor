@@ -1,0 +1,40 @@
+@using DnsmasqWebUI.Infrastructure.Services.UI.UnsavedWork.Abstractions
+@inject IUnsavedWorkRegistry UnsavedWork
+@implements IDisposable
+
+<div @oninput="MarkDirty" @onchange="MarkDirty">
+    @ChildContent
+</div>
+
+@code {
+    [Parameter, EditorRequired] public RenderFragment ChildContent { get; set; } = default!;
+    /// <summary>When false, any previously observed local input is cleared.</summary>
+    [Parameter] public bool Active { get; set; } = true;
+    /// <summary>Changing this value explicitly discards/reset local form input.</summary>
+    [Parameter] public int ResetKey { get; set; }
+
+    private ILocalUnsavedWorkRegistration? _registration;
+    private int _seenResetKey;
+
+    protected override void OnInitialized() => _registration = UnsavedWork.RegisterLocalEditor();
+
+    protected override void OnParametersSet()
+    {
+        if (!Active || _seenResetKey != ResetKey)
+            _registration?.SetDirty(false);
+        _seenResetKey = ResetKey;
+    }
+
+    private void MarkDirty()
+    {
+        // The child component may set Active during the same bubbling event.
+        // Treat the actual input as authoritative so the first keystroke is not lost.
+        _registration?.SetDirty(true);
+    }
+
+    public void Dispose()
+    {
+        _registration?.Dispose();
+        _registration = null;
+    }
+}

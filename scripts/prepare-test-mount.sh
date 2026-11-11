@@ -42,6 +42,7 @@ usage() {
   echo "  --source DIR        Source to copy from (default: testdata)"
   echo "  --mount DIR         Target mount directory (default: testdata-mount)"
   echo "                      Compose uses TESTDATA_MOUNT; script exports it if you use --mount."
+  echo "                      For safety, DIR must be inside this checkout, /tmp, or /var/tmp."
   echo "  --dnsmasq-version V Dnsmasq version for the harness image:"
   echo "                      latest (default), distro, or an exact upstream version like 2.91."
   echo "                      Non-default values require --build or --no-cache-build; script fails with --no-build."
@@ -125,6 +126,89 @@ fetch_url() {
   fi
   echo "Error: need curl or wget to resolve the latest upstream dnsmasq version." >&2
   return 1
+}
+
+# Resolve a path without evaluating it as shell code. For a path whose final
+# component does not exist yet, resolve the nearest existing parent so a
+# symlinked parent cannot turn a seemingly harmless relative path into a broad
+# deletion target later.
+resolve_path_for_safety() {
+  case "$1" in
+    /*) _safety_candidate="$1" ;;
+    *)  _safety_candidate="$REPO_ROOT/$1" ;;
+  esac
+
+  _safety_tail=""
+  while [ ! -e "$_safety_candidate" ] && [ ! -L "$_safety_candidate" ]; do
+    [ "$_safety_candidate" != / ] || return 1
+    _safety_name=$(basename "$_safety_candidate")
+    if [ -n "$_safety_tail" ]; then
+      _safety_tail="$_safety_name/$_safety_tail"
+    else
+      _safety_tail="$_safety_name"
+    fi
+    _safety_candidate=$(dirname "$_safety_candidate")
+  done
+
+  if [ -d "$_safety_candidate" ]; then
+    _safety_parent=$(cd -P "$_safety_candidate" 2>/dev/null && pwd) || return 1
+  else
+    _safety_parent=$(cd -P "$(dirname "$_safety_candidate")" 2>/dev/null && pwd) || return 1
+    _safety_tail="$(basename "$_safety_candidate")${_safety_tail:+/$_safety_tail}"
+  fi
+
+  if [ -n "$_safety_tail" ]; then
+    printf '%s/%s\n' "$_safety_parent" "$_safety_tail"
+  else
+    printf '%s\n' "$_safety_parent"
+  fi
+}
+
+validate_safe_mount_paths() {
+  SOURCE_ABSOLUTE=$(resolve_path_for_safety "$SOURCE_DIR") || {
+    echo "Error: cannot resolve source directory '$SOURCE_DIR' safely" >&2
+    exit 1
+  }
+  MOUNT_ABSOLUTE=$(resolve_path_for_safety "$MOUNT_DIR") || {
+    echo "Error: cannot resolve mount directory '$MOUNT_DIR' safely" >&2
+    exit 1
+  }
+
+  case "$MOUNT_ABSOLUTE" in
+    /|"$REPO_ROOT"|"$SOURCE_ABSOLUTE"|/tmp|/var|/home|/usr|/etc|/opt)
+      echo "Error: refusing unsafe mount directory '$MOUNT_DIR'" >&2
+      exit 1
+      ;;
+  esac
+
+  # Clearing the source, a source descendant, or an ancestor of the source
+  # would erase fixtures or make the sync recurse into itself.
+  case "$MOUNT_ABSOLUTE" in
+    "$SOURCE_ABSOLUTE"/*)
+      echo "Error: mount directory must not be inside the source directory" >&2
+      exit 1
+      ;;
+  esac
+  case "$SOURCE_ABSOLUTE" in
+    "$MOUNT_ABSOLUTE"/*)
+      echo "Error: mount directory must not contain the source directory" >&2
+      exit 1
+      ;;
+  esac
+
+  # The harness deliberately writes and may clear the mount. Limit it to the
+  # checkout or an explicitly disposable temporary directory; this keeps a
+  # typo such as --mount /etc/dnsmasq from becoming a destructive operation.
+  case "$MOUNT_ABSOLUTE" in
+    "$REPO_ROOT"/*|/tmp/*|/var/tmp/*) ;;
+    *)
+      echo "Error: mount directory must be inside this repository, /tmp, or /var/tmp" >&2
+      exit 1
+      ;;
+  esac
+
+  SOURCE_DIR="$SOURCE_ABSOLUTE"
+  MOUNT_DIR="$MOUNT_ABSOLUTE"
 }
 
 resolve_dnsmasq_version() {
@@ -235,6 +319,8 @@ cd "$REPO_ROOT"
 : "${MOUNT_DIR:=testdata-mount}"
 : "${DNSMASQ_VERSION:=latest}"
 
+validate_safe_mount_paths
+
 # Stop and/or tidy: no prepare, no start
 if [ "$STOP" = true ] || [ "$TIDY" = true ]; then
   echo "Stopping test harness: docker compose -f $COMPOSE_FILE down"
@@ -259,17 +345,19 @@ fi
 # Resolve "latest" only when we will build; avoid network when doing a no-build run.
 WILL_BUILD=false
 [ "$BUILD" = true ] || [ "$NO_CACHE_BUILD" = true ] && WILL_BUILD=true
-if [ "$WILL_BUILD" = false ] && [ "$DNSMASQ_VERSION" != "latest" ] && [ "$DNSMASQ_VERSION" != "distro" ]; then
+if [ "$PREPARE_ONLY" = false ] && [ "$WILL_BUILD" = false ] && [ "$DNSMASQ_VERSION" != "latest" ]; then
   echo "Error: --dnsmasq-version $DNSMASQ_VERSION has no effect without --build or --no-cache-build. Add --build or omit --dnsmasq-version for a no-build run." >&2
   exit 1
 fi
-if [ "$WILL_BUILD" = true ]; then
+if [ "$PREPARE_ONLY" = false ] && [ "$WILL_BUILD" = true ]; then
   resolve_dnsmasq_version
 fi
 
-# Take the harness down so all containers (including one-shot DHCP clients) are recreated on up.
-echo "Stopping test harness: docker compose -f $COMPOSE_FILE down"
-docker compose -f "$COMPOSE_FILE" down
+# Preparation alone must not contact Docker or stop a running harness.
+if [ "$PREPARE_ONLY" = false ]; then
+  echo "Stopping test harness: docker compose -f $COMPOSE_FILE down"
+  docker compose -f "$COMPOSE_FILE" down
+fi
 
 mkdir -p "$MOUNT_DIR"
 
@@ -338,18 +426,24 @@ if [ "$MINIMAL_CONF" = true ]; then
 fi
 
 if [ "$NO_CACHE_BUILD" = true ]; then
-  BUILD_CMD="docker compose -f $COMPOSE_FILE build --pull --no-cache"
-  echo "Running: $BUILD_CMD"
-  $BUILD_CMD
+  echo "Running: docker compose -f $COMPOSE_FILE build --pull --no-cache"
+  docker compose -f "$COMPOSE_FILE" build --pull --no-cache
 fi
 
-COMPOSE_CMD="docker compose -f $COMPOSE_FILE up -d"
 if [ "$BUILD" = true ] && [ "$NO_CACHE_BUILD" != true ]; then
-  COMPOSE_CMD="$COMPOSE_CMD --build"
-fi
-if [ "$RECREATE" = true ]; then
-  COMPOSE_CMD="$COMPOSE_CMD --force-recreate"
+  if [ "$RECREATE" = true ]; then
+    echo "Running: docker compose -f $COMPOSE_FILE up -d --build --force-recreate"
+    exec docker compose -f "$COMPOSE_FILE" up -d --build --force-recreate
+  fi
+
+  echo "Running: docker compose -f $COMPOSE_FILE up -d --build"
+  exec docker compose -f "$COMPOSE_FILE" up -d --build
 fi
 
-echo "Running: $COMPOSE_CMD"
-exec $COMPOSE_CMD
+if [ "$RECREATE" = true ]; then
+  echo "Running: docker compose -f $COMPOSE_FILE up -d --force-recreate"
+  exec docker compose -f "$COMPOSE_FILE" up -d --force-recreate
+fi
+
+echo "Running: docker compose -f $COMPOSE_FILE up -d"
+exec docker compose -f "$COMPOSE_FILE" up -d

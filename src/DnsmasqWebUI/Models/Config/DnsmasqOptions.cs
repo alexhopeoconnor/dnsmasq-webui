@@ -77,6 +77,13 @@ public class DnsmasqOptions
     /// <summary>Timeout in seconds for <see cref="ValidateCommand"/>. Default 10.</summary>
     public int ValidateTimeoutSeconds { get; set; } = 10;
 
+    /// <summary>
+    /// Maximum time reserved for restoration after a write, validation, apply, or request
+    /// cancellation failure. Recovery deliberately receives a fresh token so it is not skipped
+    /// merely because the original request was cancelled. Default 30.
+    /// </summary>
+    public int RecoveryTimeoutSeconds { get; set; } = 30;
+
     /// <summary>Command to probe dnsmasq version (e.g. "dnsmasq --version"). Used for minimum-version checks.</summary>
     public string? VersionCommand { get; set; } = "dnsmasq --version";
 
@@ -106,4 +113,7 @@ public class DnsmasqOptions
 
     /// <summary><see cref="ValidateTimeoutSeconds"/> as <see cref="TimeSpan"/>.</summary>
     public TimeSpan ValidateTimeout => TimeSpan.FromSeconds(ValidateTimeoutSeconds);
+
+    /// <summary><see cref="RecoveryTimeoutSeconds"/> as <see cref="TimeSpan"/>.</summary>
+    public TimeSpan RecoveryTimeout => TimeSpan.FromSeconds(RecoveryTimeoutSeconds);
 }

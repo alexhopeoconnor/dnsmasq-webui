@@ -170,15 +170,17 @@ export function disposeTableScrollCue() {
 }
 
 /**
- * Returns true if the active element is not inside `container` (e.g. focus left a table row).
+ * Returns true if the active element is not inside either supplied editor container
+ * (e.g. focus left a table row and its associated action controls).
  * Use after a short delay following focusout so document.activeElement has updated.
  * @param {HTMLElement | null} container
+ * @param {HTMLElement | null} relatedContainer
  */
-export function isFocusOutsideElement(container) {
+export function isFocusOutsideElement(container, relatedContainer) {
     if (!container) return true;
     const active = document.activeElement;
     if (!active) return true;
-    return !container.contains(active);
+    return !container.contains(active) && !relatedContainer?.contains(active);
 }
 
 export function wasRecentCueInteraction() {

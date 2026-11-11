@@ -1,4 +1,4 @@
-using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config.Abstractions;
+using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Queries.Abstractions;
 using DnsmasqWebUI.Models.Dnsmasq;
 using DnsmasqWebUI.Models.Dnsmasq.EffectiveConfig;
 using Microsoft.AspNetCore.Http;
@@ -11,12 +11,12 @@ namespace DnsmasqWebUI.Controllers;
 [Route("api/[controller]")]
 public class ConfigController : ControllerBase
 {
-    private readonly IDnsmasqConfigSetService _configSetService;
+    private readonly IConfigSetQueryService _configSetQueryService;
     private readonly ILogger<ConfigController> _logger;
 
-    public ConfigController(IDnsmasqConfigSetService configSetService, ILogger<ConfigController> logger)
+    public ConfigController(IConfigSetQueryService configSetQueryService, ILogger<ConfigController> logger)
     {
-        _configSetService = configSetService;
+        _configSetQueryService = configSetQueryService;
         _logger = logger;
     }
 
@@ -27,7 +27,7 @@ public class ConfigController : ControllerBase
         try
         {
             _logger.LogDebug("Get config set");
-            var set = await _configSetService.GetConfigSetAsync(ct);
+            var set = await _configSetQueryService.GetAsync(ct);
             return Ok(set);
         }
         catch (Exception ex)

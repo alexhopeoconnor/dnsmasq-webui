@@ -9,7 +9,7 @@ namespace DnsmasqWebUI.Models.Hosts;
 /// <param name="Path">Absolute path of this source or directory member.</param>
 /// <param name="ConfiguredPath">The configured <c>addn-hosts</c> or <c>hostsdir</c> path. Equals <paramref name="Path"/> for direct file sources.</param>
 /// <param name="IsDirectory">Whether this item is a configured directory rather than a file member.</param>
-/// <param name="IsActive">Whether dnsmasq will use this source under the current effective configuration.</param>
+/// <param name="IsActive">Whether the parsed configuration indicates this source is active. This is not proof that the daemon successfully opened or loaded it.</param>
 /// <param name="InactiveReason">Why a configured source is inactive, when applicable.</param>
 /// <param name="LoadOrder">Best available source order for display and diagnostics.</param>
 /// <param name="Diagnostic">Missing/unreadable source diagnostic, when available.</param>

@@ -1,0 +1,106 @@
+name: Validate
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Restore locked dependencies
+        run: dotnet restore DnsmasqWebUI.sln --locked-mode
+      - name: Test Release build
+        run: dotnet test DnsmasqWebUI.sln -c Release --no-restore --logger trx --results-directory artifacts/tests
+      - name: Installer and harness regressions (dash and BusyBox ash)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y busybox
+          TEST_SHELL=/bin/dash ./scripts/test-shell.sh
+          mkdir -p /tmp/dnsmasq-test-shell
+          ln -s "$(command -v busybox)" /tmp/dnsmasq-test-shell/sh
+          TEST_SHELL=/tmp/dnsmasq-test-shell/sh ./scripts/test-shell.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unit-test-results
+          path: artifacts/tests
+          if-no-files-found: warn
+
+  dns-smoke:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dnsmasq: '2.91'
+            features: default
+          - dnsmasq: '2.93'
+            features: default
+          - dnsmasq: '2.93'
+            features: dnssec-nftset
+          - dnsmasq: distro
+            features: default
+    steps:
+      - uses: actions/checkout@v4
+      - name: Live DNS overlay smoke under restrictive application umask
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          set -o pipefail
+          ./scripts/smoke-test-harness.sh --dnsmasq-version '${{ matrix.dnsmasq }}' --dnsmasq-features '${{ matrix.features }}' --app-umask 0077 --fresh-managed-hosts 2>&1 | tee artifacts/smoke.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dnsmasq-${{ matrix.dnsmasq }}-${{ matrix.features }}-smoke
+          path: artifacts/smoke.log
+          if-no-files-found: warn
+
+  browser-acceptance:
+    # This job owns its own /tmp mount, Compose project and external Docker network. It never
+    # shares testdata-mount with the normal local harness.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Browser-to-dnsmasq workflows through direct and authenticated proxy paths
+        run: ./scripts/run-browser-tests.sh --dnsmasq-version 2.93
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-acceptance-results
+          path: artifacts/browser
+          if-no-files-found: warn
+
+  upstream-discovery:
+    # Moving upstream is an explicit compatibility discovery run. Release gates
+    # use the fixed regression versions above and record distro package reality.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve and exercise latest upstream daemon
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          set -o pipefail
+          ./scripts/smoke-test-harness.sh --dnsmasq-version latest 2>&1 | tee artifacts/upstream.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: latest-upstream-discovery
+          path: artifacts/upstream.log
+          if-no-files-found: warn

@@ -41,7 +41,7 @@
                                 <ul class="small ec-save-modal-backup-list mb-0 mt-1">
                                     @foreach (var b in SaveResult.Backups)
                                     {
-                                        <li><code class="ec-save-modal-backup-code">@System.IO.Path.GetFileName(b.TargetPath)</code> → <code class="ec-save-modal-backup-code">@System.IO.Path.GetFileName(b.BackupPath)</code></li>
+                                        <li><code class="ec-save-modal-backup-code">@System.IO.Path.GetFileName(b.TargetPath)</code> → <code class="ec-save-modal-backup-code">@(b.TargetExisted ? System.IO.Path.GetFileName(b.BackupPath) : "absent (remove on restore)")</code></li>
                                     }
                                 </ul>
                             </p>
@@ -69,7 +69,7 @@
                                 <ul class="small ec-save-modal-backup-list mb-0 mt-1">
                                     @foreach (var b in SaveResult.Backups)
                                     {
-                                        <li><code class="ec-save-modal-backup-code">@System.IO.Path.GetFileName(b.TargetPath)</code> → <code class="ec-save-modal-backup-code">@System.IO.Path.GetFileName(b.BackupPath)</code></li>
+                                        <li><code class="ec-save-modal-backup-code">@System.IO.Path.GetFileName(b.TargetPath)</code> → <code class="ec-save-modal-backup-code">@(b.TargetExisted ? System.IO.Path.GetFileName(b.BackupPath) : "absent (remove on restore)")</code></li>
                                     }
                                 </ul>
                             </p>
@@ -113,7 +113,7 @@
                                 <ul class="small ec-save-modal-backup-list mb-0 mt-1">
                                     @foreach (var b in SaveResult.Backups)
                                     {
-                                        <li><code class="ec-save-modal-backup-code">@System.IO.Path.GetFileName(b.TargetPath)</code> → <code class="ec-save-modal-backup-code">@System.IO.Path.GetFileName(b.BackupPath)</code></li>
+                                        <li><code class="ec-save-modal-backup-code">@System.IO.Path.GetFileName(b.TargetPath)</code> → <code class="ec-save-modal-backup-code">@(b.TargetExisted ? System.IO.Path.GetFileName(b.BackupPath) : "absent (remove on restore)")</code></li>
                                     }
                                 </ul>
                             </p>

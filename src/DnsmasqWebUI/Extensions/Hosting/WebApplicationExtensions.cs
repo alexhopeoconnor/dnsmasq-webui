@@ -13,18 +13,34 @@ namespace DnsmasqWebUI.Extensions.Hosting;
 public static class WebApplicationExtensions
 {
     /// <summary>
-    /// Uses forwarded headers (X-Forwarded-For, X-Forwarded-Proto) when ForwardedHeaders:Enabled is true.
+    /// Uses forwarded headers from explicitly trusted proxy addresses/networks when
+    /// <c>ForwardedHeaders:Enabled</c> is true. By default only loopback proxies are trusted.
     /// </summary>
     public static IApplicationBuilder UseForwardedHeadersFromConfiguration(this IApplicationBuilder app, IConfiguration configuration)
     {
         if (!configuration.GetValue<bool>("ForwardedHeaders:Enabled"))
             return app;
 
-        app.UseForwardedHeaders(new ForwardedHeadersOptions
+        var options = new ForwardedHeadersOptions
         {
             ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
             KnownIPNetworks = { new System.Net.IPNetwork(IPAddress.Loopback, 8) },
-        });
+        };
+
+        foreach (var proxy in configuration.GetSection("ForwardedHeaders:KnownProxies").Get<string[]>() ?? [])
+        {
+            if (!IPAddress.TryParse(proxy, out var address))
+                throw new InvalidOperationException($"ForwardedHeaders:KnownProxies contains an invalid IP address: '{proxy}'.");
+            options.KnownProxies.Add(address);
+        }
+        foreach (var network in configuration.GetSection("ForwardedHeaders:KnownNetworks").Get<string[]>() ?? [])
+        {
+            if (!System.Net.IPNetwork.TryParse(network, out var parsed))
+                throw new InvalidOperationException($"ForwardedHeaders:KnownNetworks contains an invalid CIDR network: '{network}'.");
+            options.KnownIPNetworks.Add(parsed);
+        }
+
+        app.UseForwardedHeaders(options);
 
         return app;
     }

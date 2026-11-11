@@ -1,10 +1,9 @@
 @namespace DnsmasqWebUI.Components.EffectiveConfig
-@using DnsmasqWebUI.Extensions.DependencyInjection
 @using DnsmasqWebUI.Extensions.Interop
 @using Microsoft.AspNetCore.Components
 @using Microsoft.JSInterop
 @using System.Text.Json.Serialization
-@inject IHttpClientFactory HttpFactory
+@inject IWebHostEnvironment WebHostEnvironment
 @inject IJSRuntime JSRuntime
 @implements IAsyncDisposable
 
@@ -130,15 +129,21 @@
 
         try
         {
-            var http = HttpFactory.CreateClient(ServiceCollectionExtensions.DnsmasqApiClientName);
             // Static help assets are normalised to lower case. Dnsmasq itself has a small
             // number of mixed-case option names (for example filter-A) and Linux static
             // file serving is case-sensitive.
-            var response = await http.GetAsync($"option-help/{HelpKey.ToLowerInvariant()}.html");
-            if (response.IsSuccessStatusCode)
-                _helpHtml = await response.Content.ReadAsStringAsync();
-            else
+            var normalizedKey = HelpKey.ToLowerInvariant();
+            if (normalizedKey.Any(character => !char.IsAsciiLetterOrDigit(character) && character is not '-' and not '_'))
+            {
                 _error = "Help not available for this option.";
+            }
+            else
+            {
+                var path = Path.Combine(WebHostEnvironment.WebRootPath, "option-help", normalizedKey + ".html");
+                _helpHtml = File.Exists(path) ? await File.ReadAllTextAsync(path) : null;
+                if (_helpHtml == null)
+                    _error = "Help not available for this option.";
+            }
         }
         catch
         {

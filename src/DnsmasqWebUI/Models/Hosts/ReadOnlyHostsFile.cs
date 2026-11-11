@@ -8,7 +8,7 @@ namespace DnsmasqWebUI.Models.Hosts;
 /// <param name="Path">Absolute path of the hosts file (e.g. /etc/hosts or an addn-hosts path).</param>
 /// <param name="Entries">Parsed entries from the file (IP, names, comments, passthrough).</param>
 /// <param name="SourceKind">How dnsmasq reaches the file.</param>
-/// <param name="IsActive">Whether dnsmasq currently uses this source.</param>
+/// <param name="IsActive">Whether parsed configuration indicates this source is active; this does not prove daemon readability or loading.</param>
 /// <param name="InactiveReason">Why the source is inactive, when applicable.</param>
 /// <param name="LoadOrder">Best available load order for the source.</param>
 /// <param name="ConfiguredPath">Configured path that produced this file. Differs from <paramref name="Path"/> for directory members.</param>

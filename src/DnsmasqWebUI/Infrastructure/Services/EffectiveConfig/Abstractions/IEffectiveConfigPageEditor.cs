@@ -18,6 +18,9 @@ public interface IEffectiveConfigPageEditor : IApplicationScopedService
     IReadOnlyList<string> GetEffectiveMultiValues(DnsmasqServiceStatus status, EffectiveConfigFieldRef field);
 
     void SetSingleValue(DnsmasqServiceStatus status, EffectiveConfigFieldRef field, object? newValue);
+    /// <summary>Stages a captured group of single-value edits, validates once, and notifies after all changes.</summary>
+    void SetSingleValues(DnsmasqServiceStatus status,
+        IReadOnlyList<(EffectiveConfigFieldRef Field, object? Value)> changes);
     void ReplaceMultiValues(DnsmasqServiceStatus status, EffectiveConfigFieldRef field, IReadOnlyList<string> newValues);
     void AppendMultiValue(DnsmasqServiceStatus status, EffectiveConfigFieldRef field, string newValue);
     void RemoveMultiValue(DnsmasqServiceStatus status, EffectiveConfigFieldRef field, string valueToRemove);

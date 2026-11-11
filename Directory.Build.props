@@ -1,0 +1,17 @@
+<Project>
+  <PropertyGroup>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <NuGetAudit>true</NuGetAudit>
+    <NuGetAuditMode>all</NuGetAuditMode>
+    <WarningsAsErrors>$(WarningsAsErrors);NU1903;NU1904</WarningsAsErrors>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'DnsmasqWebUI'">
+    <RuntimeFrameworkVersion>10.0.15</RuntimeFrameworkVersion>
+    <RuntimeIdentifiers>linux-x64;linux-arm64;linux-musl-x64;linux-musl-arm64</RuntimeIdentifiers>
+  </PropertyGroup>
+  <!-- .NET 10 normally injects this reference at the SDK's servicing version.
+       An explicit pin keeps locked restores consistent across SDK feature bands. -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'DnsmasqWebUI'">
+    <PackageReference Include="Microsoft.AspNetCore.App.Internal.Assets" Version="10.0.15" PrivateAssets="all" />
+  </ItemGroup>
+</Project>

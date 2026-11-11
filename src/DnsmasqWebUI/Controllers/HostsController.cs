@@ -1,4 +1,4 @@
-using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Hosts.Abstractions;
+using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Queries.Abstractions;
 using DnsmasqWebUI.Models.Hosts;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
@@ -9,17 +9,14 @@ namespace DnsmasqWebUI.Controllers;
 [Route("api/[controller]")]
 public class HostsController : ControllerBase
 {
-    private readonly IHostsFileService _hostsService;
-    private readonly IHostsCache _hostsCache;
+    private readonly IHostsQueryService _hostsQueryService;
     private readonly ILogger<HostsController> _logger;
 
     public HostsController(
-        IHostsFileService hostsService,
-        IHostsCache hostsCache,
+        IHostsQueryService hostsQueryService,
         ILogger<HostsController> logger)
     {
-        _hostsService = hostsService;
-        _hostsCache = hostsCache;
+        _hostsQueryService = hostsQueryService;
         _logger = logger;
     }
 
@@ -29,7 +26,7 @@ public class HostsController : ControllerBase
         try
         {
             _logger.LogDebug("Get hosts");
-            var entries = await _hostsService.ReadAsync(ct);
+            var entries = await _hostsQueryService.GetManagedAsync(ct);
             return Ok(entries);
         }
         catch (Exception ex)
@@ -49,8 +46,7 @@ public class HostsController : ControllerBase
         try
         {
             _logger.LogDebug("Get readonly hosts");
-            var snapshot = await _hostsCache.GetSnapshotAsync(ct);
-            return Ok(snapshot.ReadOnlyFiles);
+            return Ok(await _hostsQueryService.GetReadOnlyAsync(ct));
         }
         catch (Exception ex)
         {
@@ -66,7 +62,7 @@ public class HostsController : ControllerBase
         try
         {
             _logger.LogDebug("Get hosts sources");
-            return Ok(await _hostsCache.GetSourcesAsync(ct));
+            return Ok(await _hostsQueryService.GetSourcesAsync(ct));
         }
         catch (Exception ex)
         {
@@ -82,7 +78,7 @@ public class HostsController : ControllerBase
         try
         {
             _logger.LogDebug("Get unified hosts rows");
-            var rows = await _hostsCache.GetUnifiedRowsAsync(ct);
+            var rows = await _hostsQueryService.GetUnifiedRowsAsync(ct);
             return Ok(rows);
         }
         catch (Exception ex)

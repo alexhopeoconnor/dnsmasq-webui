@@ -11,35 +11,43 @@
 # This keeps day-to-day harness use close to upstream while still allowing pinned-version testing.
 
 ARG DNSMASQ_VERSION=
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS base
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.15 AS base
 WORKDIR /app
 EXPOSE 8080
 EXPOSE 8081
 
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0.404 AS build
 WORKDIR /src
-COPY ["src/DnsmasqWebUI/DnsmasqWebUI.csproj", "src/DnsmasqWebUI/"]
-RUN dotnet restore "src/DnsmasqWebUI/DnsmasqWebUI.csproj"
+COPY Directory.Build.props global.json NuGet.Config ./
+COPY ["src/DnsmasqWebUI/DnsmasqWebUI.csproj", "src/DnsmasqWebUI/packages.lock.json", "src/DnsmasqWebUI/"]
+RUN dotnet restore "src/DnsmasqWebUI/DnsmasqWebUI.csproj" --locked-mode
 COPY . .
 WORKDIR "/src/src/DnsmasqWebUI"
-RUN dotnet build "DnsmasqWebUI.csproj" -c Release -o /app/build
+RUN dotnet build "DnsmasqWebUI.csproj" -c Release -o /app/build --no-restore
 
 FROM build AS publish
-RUN dotnet publish "DnsmasqWebUI.csproj" -c Release -o /app/publish /p:UseAppHost=false
+RUN dotnet publish "DnsmasqWebUI.csproj" -c Release -o /app/publish --no-restore /p:UseAppHost=false
 
 FROM base AS final
 ARG DNSMASQ_VERSION=latest
+ARG DNSMASQ_FEATURES=default
 WORKDIR /app
 # Containers need an all-interface listener for their internal network. Control
 # host exposure with the Docker/Compose port mapping rather than copying this
 # value into a host installation.
 ENV ASPNETCORE_URLS=http://+:8080
 # Install dnsmasq either from the distro package or by building an upstream release.
-RUN if [ "$DNSMASQ_VERSION" = "distro" ]; then \
-    apt-get update && apt-get install -y --no-install-recommends dnsmasq procps \
+RUN case "$DNSMASQ_FEATURES" in \
+      default) DNSMASQ_COPTS=""; DNSMASQ_BUILD_DEPS="" ;; \
+      dnssec-nftset) DNSMASQ_COPTS="-DHAVE_DNSSEC -DHAVE_NFTSET"; DNSMASQ_BUILD_DEPS="nettle-dev libgmp-dev libnftables-dev pkg-config" ;; \
+      *) echo "Unknown DNSMASQ_FEATURES: $DNSMASQ_FEATURES" >&2; exit 1 ;; \
+    esac \
+    && if [ "$DNSMASQ_VERSION" = "distro" ]; then \
+    test "$DNSMASQ_FEATURES" = default \
+    && apt-get update && apt-get install -y --no-install-recommends dnsmasq procps util-linux \
     && rm -rf /var/lib/apt/lists/*; \
     else \
-    apt-get update && apt-get install -y --no-install-recommends procps curl build-essential xz-utils ca-certificates \
+    apt-get update && apt-get install -y --no-install-recommends procps util-linux curl build-essential xz-utils ca-certificates $DNSMASQ_BUILD_DEPS \
     && rm -rf /var/lib/apt/lists/* \
     && if [ "$DNSMASQ_VERSION" = "latest" ]; then \
          DNSMASQ_VERSION="$(curl -fsSL https://thekelleys.org.uk/dnsmasq/ | grep -o 'dnsmasq-[0-9][0-9.]*\.tar\.xz' | sed 's/^dnsmasq-//; s/\.tar\.xz$//' | sort -V | tail -n1)"; \
@@ -48,15 +56,16 @@ RUN if [ "$DNSMASQ_VERSION" = "distro" ]; then \
     && echo "Building dnsmasq $DNSMASQ_VERSION from upstream source" \
     && curl -fsSL "https://thekelleys.org.uk/dnsmasq/dnsmasq-${DNSMASQ_VERSION}.tar.xz" -o /tmp/dnsmasq.tar.xz \
     && tar -C /tmp -xJf /tmp/dnsmasq.tar.xz \
-    && make -C /tmp/dnsmasq-${DNSMASQ_VERSION} -j"$(nproc)" \
-    && make -C /tmp/dnsmasq-${DNSMASQ_VERSION} install PREFIX=/usr \
+    && make -C /tmp/dnsmasq-${DNSMASQ_VERSION} -j"$(nproc)" COPTS="$DNSMASQ_COPTS" \
+    && make -C /tmp/dnsmasq-${DNSMASQ_VERSION} install PREFIX=/usr COPTS="$DNSMASQ_COPTS" \
     && rm -rf /tmp/dnsmasq-${DNSMASQ_VERSION} /tmp/dnsmasq.tar.xz \
     && apt-get purge -y build-essential curl xz-utils \
     && apt-get autoremove -y --purge \
     && rm -rf /var/lib/apt/lists/*; \
-    fi
-COPY scripts/entrypoint.sh scripts/dnsmasq-status.sh ./
-RUN chmod +x entrypoint.sh dnsmasq-status.sh
+    fi \
+    && dnsmasq --version
+COPY scripts/entrypoint.sh scripts/dnsmasq-status.sh scripts/restart-dnsmasq.sh ./
+RUN chmod +x entrypoint.sh dnsmasq-status.sh restart-dnsmasq.sh
 # curl for HEALTHCHECK (aspnet image has no curl/wget)
 RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 # .NET publish last - only this layer invalidates when code changes

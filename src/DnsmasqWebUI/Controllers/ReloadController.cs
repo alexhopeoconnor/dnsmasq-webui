@@ -1,4 +1,4 @@
-using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config.Abstractions;
+using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Queries.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Reload.Abstractions;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
@@ -9,14 +9,12 @@ namespace DnsmasqWebUI.Controllers;
 [Route("api/[controller]")]
 public class ReloadController : ControllerBase
 {
-    private readonly IReloadService _reloadService;
-    private readonly IConfigSetCache _configSetCache;
+    private readonly IReloadOperationService _reloadOperationService;
     private readonly ILogger<ReloadController> _logger;
 
-    public ReloadController(IReloadService reloadService, IConfigSetCache configSetCache, ILogger<ReloadController> logger)
+    public ReloadController(IReloadOperationService reloadOperationService, ILogger<ReloadController> logger)
     {
-        _reloadService = reloadService;
-        _configSetCache = configSetCache;
+        _reloadOperationService = reloadOperationService;
         _logger = logger;
     }
 
@@ -25,10 +23,8 @@ public class ReloadController : ControllerBase
     {
         try
         {
-            var result = await _reloadService.ReloadAsync(ct);
+            var result = await _reloadOperationService.ReloadAsync(ct);
             _logger.LogInformation("Hosts-data reload requested, success={Success}", result.Success);
-            if (result.Success)
-                _configSetCache.Invalidate();
             return Ok(result);
         }
         catch (Exception ex)

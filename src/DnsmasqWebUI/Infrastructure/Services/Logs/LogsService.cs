@@ -26,6 +26,7 @@ public sealed class LogsService : ILogsService
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IOptions<DnsmasqOptions> _options;
     private readonly IAppLogsBuffer _appLogsBuffer;
+    private readonly ILocalLogsFeed _localLogsFeed;
     private readonly ILogger<LogsService> _logger;
     private readonly object _dnsmasqLock = new();
     private string _lastDnsmasqOutput = "";
@@ -35,12 +36,14 @@ public sealed class LogsService : ILogsService
         IServiceScopeFactory scopeFactory,
         IOptions<DnsmasqOptions> options,
         IAppLogsBuffer appLogsBuffer,
+        ILocalLogsFeed localLogsFeed,
         ILogger<LogsService> logger)
     {
         _hubContext = hubContext;
         _scopeFactory = scopeFactory;
         _options = options;
         _appLogsBuffer = appLogsBuffer;
+        _localLogsFeed = localLogsFeed;
         _logger = logger;
     }
 
@@ -162,6 +165,12 @@ public sealed class LogsService : ILogsService
         for (var i = 0; i < chunks.Count; i++)
         {
             var payload = new LogsUpdatePayload(i == 0 ? mode : "append", chunks[i]);
+            var stream = method == "DnsmasqLogsUpdate"
+                ? LocalLogsStream.Dnsmasq
+                : LocalLogsStream.Application;
+            // Deliver locally first.  An authenticated proxy or a disconnected external SignalR
+            // client must not prevent the server-rendered circuit from receiving its own update.
+            await _localLogsFeed.PublishAsync(stream, payload, ct);
             await _hubContext.Clients.All.SendAsync(method, payload, ct);
         }
     }

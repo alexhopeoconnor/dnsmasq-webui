@@ -1,6 +1,6 @@
 using System.Reflection;
-using DnsmasqWebUI.Infrastructure.Client;
 using DnsmasqWebUI.Infrastructure.Client.Abstractions;
+using DnsmasqWebUI.Infrastructure.Client.Server;
 using DnsmasqWebUI.Infrastructure.Services.Registration.Abstractions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -10,31 +10,23 @@ namespace DnsmasqWebUI.Extensions.DependencyInjection;
 
 public static class ServiceCollectionExtensions
 {
-    /// <summary>Name of the HttpClient used for same-host API calls (status, config, reload, hosts, etc.).</summary>
-    public const string DnsmasqApiClientName = "DnsmasqWebUI.Api";
-
     /// <summary>Name of the HttpClient used for GitHub API (e.g. latest release check).</summary>
     public const string GitHubClientName = "DnsmasqWebUI.GitHub";
 
     /// <summary>
-    /// Registers the named HttpClient for same-host API calls and all typed API clients
-    /// (IStatusClient, IConfigSetClient, IReloadClient, IHostsClient, IDhcpHostsClient, ILeasesClient).
+    /// Registers in-process adapters for the interactive server UI. Public controller routes remain
+    /// available to external callers, but a server-rendered component must not call back through
+    /// the public proxy where browser cookies and path-base routing may not be available.
     /// </summary>
     public static IServiceCollection AddDnsmasqApiHttpClients(this IServiceCollection services)
     {
-        services.AddHttpClient(DnsmasqApiClientName, client =>
-        {
-            client.BaseAddress = new Uri("http://localhost/", UriKind.Absolute);
-        })
-        .AddHttpMessageHandler<SameHostBaseAddressHandler>();
-
-        services.AddHttpClient<IStatusClient, StatusClient>(DnsmasqApiClientName);
-        services.AddHttpClient<IConfigSetClient, ConfigSetClient>(DnsmasqApiClientName);
-        services.AddHttpClient<IReloadClient, ReloadClient>(DnsmasqApiClientName);
-        services.AddHttpClient<IHostsClient, HostsClient>(DnsmasqApiClientName);
-        services.AddHttpClient<IDhcpHostsClient, DhcpHostsClient>(DnsmasqApiClientName);
-        services.AddHttpClient<ILeasesClient, LeasesClient>(DnsmasqApiClientName);
-        services.AddHttpClient<ILoggingClient, LoggingClient>(DnsmasqApiClientName);
+        services.AddScoped<IStatusClient, ServerStatusClient>();
+        services.AddScoped<IConfigSetClient, ServerConfigSetClient>();
+        services.AddScoped<IReloadClient, ServerReloadClient>();
+        services.AddScoped<IHostsClient, ServerHostsClient>();
+        services.AddScoped<IDhcpHostsClient, ServerDhcpHostsClient>();
+        services.AddScoped<ILeasesClient, ServerLeasesClient>();
+        services.AddScoped<ILoggingClient, ServerLoggingClient>();
 
         services.AddHttpClient(GitHubClientName, client =>
         {

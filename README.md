@@ -36,10 +36,21 @@ dnsmasq-webui is designed as a **managed overlay**, not as a general-purpose edi
 - Your main config and other included sources remain visible with provenance but are treated as external inputs.
 - Safe last-wins settings can be overridden through the managed file; values that cannot be safely removed or negated remain protected.
 - Every save creates backups, validates dnsmasq, applies managed `.conf` changes with a full restart (or Hosts-only changes with a lightweight reload), and restores the previous managed files automatically if validation or apply fails.
+- Managed writes replace only regular, singly linked files. Existing owner, group, mode, ACLs and supported security labels are retained; new managed Hosts files are explicitly `0644` even under a restrictive umask. Symlinks, nonregular files, multiply linked files, and unsupported integrity/capability labels fail before replacement.
 - The Hosts page shows managed, system, `addn-hosts`, and `hostsdir` sources separately. Refresh before editing if an external tool also writes these files.
+- Refresh preserves a draft's original baseline. If the source changes externally, save refuses the stale draft until you explicitly discard/reload it; refresh never silently rebases an edit.
+- Shared staged changes survive internal navigation. Page-local unfinished input is separately tracked and prompts before navigation or refresh would discard it.
 - The legacy raw managed-config API (`/api/config/managed`) is retired and returns HTTP 410. It is not a supported automation boundary; use the Effective Config and Hosts workflows so changes receive the same validation, conflict checks, backup, reload, and rollback protections.
 
 Host installs and generated systemd services bind to loopback (`127.0.0.1:8080`) by default. For an internal deployment, put Traefik (or another reverse proxy) in front of that loopback address. Authentication is intentionally delegated to that boundary, for example Authentik through Traefik. Do not expose the app's management port directly unless you have separately established an appropriate network and authentication boundary. An explicit `ASPNETCORE_URLS` setting always overrides the local default.
+
+### Reverse proxy and a path prefix
+
+The server-rendered UI uses in-process application services, so saves, status, logs and downloads do not make a second callback through the public proxy or depend on browser cookies. To publish it below a prefix such as `https://dns.example/dns/`, set `Application__PathBase=/dns`. Both proxies that preserve `/dns` upstream and proxies that strip it are supported; generated assets, downloads and the Blazor connection remain below `/dns/`.
+
+If `ForwardedHeaders__Enabled=true`, explicitly list the proxy with indexed environment keys (for example `ForwardedHeaders__KnownNetworks__0=10.0.0.0/24`, or a JSON array in configuration). Configured entries and loopback proxies may supply forwarded scheme/client headers; the application does not trust arbitrary forwarded headers or `X-Forwarded-Prefix`.
+
+The Hosts source inventory reports what the application read and what the parsed configuration references. It is not evidence that dnsmasq itself opened every source or that a live DNS lookup resolved from it; use the isolated DNS acceptance checks for that distinction.
 
 ```bash
 ASPNETCORE_URLS=http://127.0.0.1:8080
@@ -49,7 +60,7 @@ ASPNETCORE_URLS=http://127.0.0.1:8080
 
 ## Quick start and install
 
-**Prerequisites:** Linux. dnsmasq (or a dnsmasq container) should already be set up. For the install script: `curl`, `jq`, `unzip`. (WSL may work but is untested.)
+**Prerequisites:** Linux. dnsmasq (or a dnsmasq container) should already be set up. For the install script: `curl`, `jq`, Info-ZIP `unzip`, and standard Linux utilities including `timeout` and `stat`. (WSL may work but is untested.)
 
 ### Install from release
 
@@ -92,7 +103,7 @@ On systemd-based systems you can install a unit so the app runs as a service. Us
 sudo ./scripts/install.sh --system --service     # System service (starts at boot)
 ```
 
-After install: configure the app (see [Configuration](#configuration)), then start the service: `systemctl --user start dnsmasq-webui` or `sudo systemctl start dnsmasq-webui`. User services run only when you’re logged in unless you enable linger: `loginctl enable-linger`. If you add `--service` later or switch from user to system service (or vice versa), the script removes the previous service type before installing the new one.
+After install: configure the app (see [Configuration](#configuration)), then start the service: `systemctl --user start dnsmasq-webui` or `sudo systemctl start dnsmasq-webui`. User services run only when you’re logged in unless you enable linger: `loginctl enable-linger`. Updates preserve an existing unit and its enabled/running state. Switching between a user and system service is explicit: stop and remove the previous installation’s unit first. New units are enabled but left stopped until configured.
 
 **Configure at install:** You can pass config when installing so the app and service are configured in one step. Use **`--set KEY=VALUE`** (e.g. `--set Application__ApplicationTitle=Tree DNS` or `--set ASPNETCORE_URLS=http://127.0.0.1:8080`) or **env vars** with prefix **`DNSMASQ_WEBUI_`** (e.g. `DNSMASQ_WEBUI_Application__ApplicationTitle=Tree DNS`). With `sudo`, env vars are not passed to the script by default—use `--set` or `sudo -E`. The script writes an env file used by the service (system: `/etc/default/dnsmasq-webui`; user: `install-dir/dnsmasq-webui.env`) and sets new host services to listen on **`127.0.0.1:8080`** by default. Use `ASPNETCORE_URLS=http://0.0.0.0:8080` only when a separate, trusted network and authentication boundary protects the port.
 
@@ -124,7 +135,7 @@ sudo ./scripts/install.sh --uninstall --purge --system   # Also remove /opt/dnsm
 ./scripts/install.sh --version v1.0.0
 ```
 
-**If the binary fails to run** (e.g. `TypeLoadException` or glibc errors): use the install script with `--build-from-source` so the app is built for your machine. This requires the .NET SDK and a **git clone** (it does not work when installing via `curl ... | sh`). Clone the repo, then run `./scripts/install.sh --build-from-source`. The script checks that .NET is installed, detects your OS/arch, and builds (on Ubuntu it may use a distro-specific RID for a better match). Other distros use the portable RID and may still hit runtime issues; building from source on the target machine is the most reliable.
+**If the binary fails to run** (e.g. `TypeLoadException` or glibc errors): use the install script with `--build-from-source` so the app is built for your machine. This requires the .NET SDK and a **git clone** (it does not work when installing via `curl ... | sh`). Clone the repo, then run `./scripts/install.sh --build-from-source`. The script checks that .NET is installed and selects a portable Linux RID, including on Ubuntu. It checks the candidate runtime before replacing an existing installation.
 
 **Configuration:** Set at least `Dnsmasq__MainConfigPath` to your main dnsmasq config. See [Configuration](#configuration) for all options.
 
@@ -132,7 +143,11 @@ sudo ./scripts/install.sh --uninstall --purge --system   # Also remove /opt/dnsm
 
 ### Switching to a different release
 
-Re-run the install script with the same `--dir` (or default) and the desired `--version`. The script overwrites that directory with the chosen release. To go back to latest, use `--update` or omit `--version`.
+Re-run the install script with the same `--dir` (or default) and the desired `--version`. It downloads/builds into a sibling staging directory, runs the candidate’s side-effect-free `--version` check, preserves existing `appsettings*.json` and environment settings, then replaces the application directory. Old binaries and static assets are replaced completely; a previous installation is retained at the printed backup path. A failed activation or failed restart of a previously running UI restores that installation. This checks UI process startup, not DNS resolution after an application upgrade.
+
+`--set` changes only the keys supplied; other environment settings remain intact. New settings take precedence over existing values. Existing systemd environment files are preserved as data, including quoting and multiline records; **do not source them as shell scripts**. For manual runs, configure `appsettings.json` or pass explicit environment variables.
+
+The current installer requires releases **v0.0.11 or later**, which declare a safe runtime probe. To install an older release, use the installer from that release’s source tag. To select the latest release, use `--update` or omit `--version`. The installation lock prevents concurrent upgrades; after an interrupted installer, remove a reported stale lock only after confirming no installer is running.
 
 ---
 
@@ -151,7 +166,7 @@ docker build -t dnsmasq-webui .
 docker run -d -p 127.0.0.1:8080:8080 \
   -e DNSMASQ_CONF=/data/dnsmasq.conf \
   -e Dnsmasq__MainConfigPath=/data/dnsmasq.conf \
-  -e Dnsmasq__RestartCommand="pkill -x dnsmasq || true; sleep 1; dnsmasq --test --conf-file=/data/dnsmasq.conf && dnsmasq --conf-file=/data/dnsmasq.conf" \
+  -e Dnsmasq__RestartCommand="/app/restart-dnsmasq.sh" \
   -v /path/on/host:/data \
   --cap-add=NET_ADMIN \
   dnsmasq-webui
@@ -163,7 +178,7 @@ Mount your dnsmasq config directory as `/data` (or adjust paths and env vars). T
 
 The self-contained publish **works in a container** (it’s a Linux binary). You can add it to your own dnsmasq image by copying a release zip and unzipping into the image (no need to run the install script inside the container).
 
-**Example Dockerfile** (extend your dnsmasq base):
+**Example Dockerfile** (extend a Debian-based dnsmasq image with the [.NET native runtime dependencies](https://learn.microsoft.com/dotnet/core/install/linux) installed; choose a published release tag):
 
 ```dockerfile
 FROM your-dnsmasq-image:tag
@@ -172,7 +187,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends unzip curl ca-c
 
 # Download and extract the release for linux-x64 (or match your base image: linux-musl-x64 for Alpine, etc.)
 ARG RID=linux-x64
-ARG VERSION=v1.0.0
+ARG VERSION=v0.0.11
 RUN curl -sSL "https://github.com/alexhopeoconnor/dnsmasq-webui/releases/download/${VERSION}/dnsmasq-webui-${RID}.zip" -o /tmp/app.zip \
   && unzip -o /tmp/app.zip -d /app && rm /tmp/app.zip
 
@@ -181,9 +196,14 @@ WORKDIR /app
 ENV ASPNETCORE_URLS=http://+:8080
 EXPOSE 8080
 
-# Start dnsmasq (if your image doesn’t), then the app. Set DNSMASQ_CONF and Dnsmasq__* as needed.
-COPY entrypoint.sh /entrypoint.sh
-ENTRYPOINT ["/entrypoint.sh"]
+# Self-contained publishes run their executable; no dotnet command is needed.
+RUN printf '%s\n' '#!/bin/sh' \
+    'if [ -n "${DNSMASQ_CONF:-}" ]; then dnsmasq -k --conf-file="$DNSMASQ_CONF" & fi' \
+    'exec /app/DnsmasqWebUI "$@"' > /app/entrypoint.sh \
+    && chmod +x /app/entrypoint.sh
+ENTRYPOINT ["/app/entrypoint.sh"]
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
+  CMD curl -fsS http://localhost:8080/healthz/ready || exit 1
 ```
 
 Set `Dnsmasq__MainConfigPath`, `Dnsmasq__RestartCommand`, and other options via environment variables or an `appsettings.json` in `/app`. Mount your config dir and expose 8080. The image includes a **HEALTHCHECK** that calls `GET /healthz/ready`; orchestration (e.g. Kubernetes readiness probe, or Compose `depends_on: condition: service_healthy`) can use the same endpoint.
@@ -194,7 +214,7 @@ Set `Dnsmasq__MainConfigPath`, `Dnsmasq__RestartCommand`, and other options via 
 |--------|--------|--------|
 | `DNSMASQ_CONF` | `/data/dnsmasq.conf` | Path used by entrypoint to start dnsmasq (optional) |
 | `Dnsmasq__MainConfigPath` | `/data/dnsmasq.conf` | Main dnsmasq config path (required) |
-| `Dnsmasq__RestartCommand` | `pkill -x dnsmasq \|\| true; sleep 1; dnsmasq --test --conf-file=/data/dnsmasq.conf && dnsmasq --conf-file=/data/dnsmasq.conf` | Required for app-managed `.conf` changes and startup overlay attachment; must make dnsmasq re-read `.conf` includes. |
+| `Dnsmasq__RestartCommand` | `/app/restart-dnsmasq.sh` | Required for app-managed `.conf` changes and startup overlay attachment; must make dnsmasq re-read `.conf` includes. The bundled container helper validates first and retries while a previous daemon releases its listener. |
 | `Dnsmasq__ReloadCommand` | `pkill -HUP -x dnsmasq` | Optional lightweight reload for hosts data only; HUP does not re-read a newly added `conf-file=` include. |
 | `Dnsmasq__StatusShowCommand` | `/app/dnsmasq-status.sh` | Optional status output (e.g. our script in test harness) |
 | `Dnsmasq__MinimumVersion` | `2.91` | Minimum dnsmasq version (optional; default 2.91). Set `Dnsmasq__EnforceMinimumVersion=false` to allow older versions. |
@@ -230,6 +250,7 @@ The app is configured via **appsettings.json**, **environment variables**, and *
 | `SystemHostsPath` | Optional path to system hosts (read-only in UI) | `/etc/hosts` |
 | `RestartCommand` | Required for app-managed `.conf` changes and startup overlay attachment; must re-read `.conf` includes | `systemctl restart dnsmasq` |
 | `ReloadCommand` | Optional lightweight command for managed Hosts-only changes; never a fallback for `.conf` changes | `pkill -HUP -x dnsmasq` |
+| `RecoveryTimeoutSeconds` | Bounded fresh timeout used to restore snapshots after a failed/cancelled write, validation, or apply | `30` |
 | `StatusCommand` | Optional: check if dnsmasq is running | `pgrep -x dnsmasq` |
 | `StatusShowCommand` | Optional: full status output (e.g. systemctl status) | `systemctl status dnsmasq --no-pager` |
 | `LogsCommand` | Optional: recent logs (e.g. journalctl) | `journalctl -u dnsmasq -n 100 --no-pager` |
@@ -242,6 +263,7 @@ The app is configured via **appsettings.json**, **environment variables**, and *
 | Option | Description | Example |
 |--------|-------------|---------|
 | `ApplicationTitle` | Title shown in the sidebar brand and browser tab (default: "Local DNS") | `"ApplicationTitle": "My DNS"` or `Application__ApplicationTitle=My DNS` |
+| `PathBase` | Optional public reverse-proxy prefix; assets, downloads and Blazor routes are emitted below it | `Application__PathBase=/dns` |
 
 **Host / URLs:** Host services installed by this project default to `http://127.0.0.1:8080`; the development launch profiles also use localhost. Override that explicitly with `ASPNETCORE_URLS` or `--urls`, for example `ASPNETCORE_URLS=http://127.0.0.1:8080`. `http://0.0.0.0:8080` deliberately publishes on all host interfaces and should only be used behind a separate network and authentication boundary. Containers are different: use `http://+:8080` inside the container, then control host exposure with the Docker port mapping.
 
@@ -261,7 +283,7 @@ All scripts live under `scripts/` and are intended for Linux (WSL may work but i
 
 ### scripts/install.sh
 
-**Purpose:** Download and install dnsmasq-webui from a GitHub release for the current OS/arch (RID). Supports install, **update** (reinstall latest to default dir), switch-release (re-run with same `--dir` and different `--version`), and **uninstall** (remove services and symlinks; use `--purge` to also remove the install directory). Default install is user-writable (~/.local/share/dnsmasq-webui) with an optional symlink so you can run `dnsmasq-webui` from the terminal; use `--system` for a system-wide install to /opt (requires sudo). Use `--service` to install a systemd unit (user service without sudo, or system service with `--system`); only supported on systemd-based systems. When installing a service, the script removes the other type first (e.g. switching from user to system service cleans up the user unit).
+**Purpose:** Download and install dnsmasq-webui from a GitHub release for the current OS/arch (RID). Supports install, **update** (reinstall latest to default dir), switch-release (re-run with same `--dir` and different `--version`), and **uninstall** (remove services and symlinks; use `--purge` to also remove the install directory). Default install is user-writable (~/.local/share/dnsmasq-webui) with an optional symlink so you can run `dnsmasq-webui` from the terminal; use `--system` for a system-wide install to /opt (requires sudo). Use `--service` to install a systemd unit (user service without sudo, or system service with `--system`); only supported on systemd-based systems. Existing service units and their enabled/running state are preserved. Remove an old installation’s unit explicitly before switching service types.
 
 **Usage:** `./scripts/install.sh [OPTIONS]`
 
@@ -276,7 +298,7 @@ All scripts live under `scripts/` and are intended for Linux (WSL may work but i
 | `--update` | Reinstall latest into the default user directory (~/.local/share/dnsmasq-webui). |
 | `--dir DIR` | Install into DIR instead of default. |
 | `--system` | Install to /opt/dnsmasq-webui and symlink /usr/local/bin/dnsmasq-webui. Requires root (run with sudo). |
-| `--service` | Install a systemd unit so the app runs as a service. With `--system`: system unit (requires root, starts at boot). Without: user unit (no sudo, starts at login). Removes the other type first if present. Only on systemd-based systems. |
+| `--service` | Install a systemd unit so the app runs as a service. With `--system`: system unit (requires root, starts at boot). Without: user unit (no sudo, starts at login). Preserves existing unit state; service-type switching is explicit. Only on systemd-based systems. |
 | `--set KEY=VALUE` | Set an env var for the app at install (e.g. `Application__ApplicationTitle=Tree DNS`, `ASPNETCORE_URLS=http://127.0.0.1:8080`). Multiple allowed. Written to the service env file or install-dir `dnsmasq-webui.env` for manual runs. With sudo, prefer `--set` (env is not passed by default). |
 | Env `DNSMASQ_WEBUI_*` | Any env var starting with `DNSMASQ_WEBUI_` is passed through (e.g. `DNSMASQ_WEBUI_Application__ApplicationTitle=Tree DNS`). For system install with sudo use `--set` or `sudo -E`. |
 | `--uninstall` | Remove systemd units and symlinks (user and, if root, system). Does not remove the install directory. |
@@ -300,19 +322,19 @@ Invalid combinations (script errors with a clear message): `--purge` without `--
    **Command:** `sudo ./scripts/install.sh --system`
 
 4. **Install a systemd unit that starts at boot** so the UI runs as a service.  
-   Script checks root and systemd, installs and enables the system unit, and removes the invoking user's user unit so you do not have both.  
+   Script checks root and systemd, then creates/enables a new system unit or preserves an existing unit’s state.
    **Command:** `sudo ./scripts/install.sh --system --service`
 
 5. **Install a user systemd unit (no sudo)** that starts when you log in.  
-   Script installs and enables the user unit and removes any existing user unit; if a system unit exists it tells you how to remove it.  
+   Script creates/enables a new user unit and preserves an existing user unit’s state. Another installation’s unit is left intact.
    **Command:** `./scripts/install.sh --service`
 
 6. **Upgrade your existing install to the latest release** without changing where it is installed.  
    `--update` keeps your current target (default dir, `--dir`, or `--system`) and installs latest there.  
    **Commands:** `./scripts/install.sh --update` or `sudo ./scripts/install.sh --update --system` or `./scripts/install.sh --update --dir /path`
 
-7. **Switch from user service to system service (or the other way)** without manually removing the old unit.  
-   Installing one type removes the other for that scope (or tells you how to remove the system unit when installing user).  
+7. **Switch from user service to system service (or the other way)** after explicitly removing the old unit.
+   Stop/remove the previous unit first; installing one service type does not remove another type.
    **Commands:** `sudo ./scripts/install.sh --system --service` (user to system) or `./scripts/install.sh --service` (system to user; run `sudo ./scripts/install.sh --uninstall` first if you had a system unit).
 
 8. **Uninstall cleanly:** remove services and symlinks, and optionally delete the install directory.  
@@ -354,7 +376,7 @@ sudo ./scripts/install.sh --uninstall --purge --system
 # Install to custom dir
 ./scripts/install.sh --dir /opt/dnsmasq-webui
 
-# Switch to another release (overwrites that dir)
+# Switch to another supported release (staged, preserving configuration)
 ./scripts/install.sh --dir ~/.local/share/dnsmasq-webui --version v0.9.0
 
 # List releases
@@ -369,8 +391,8 @@ sudo ./scripts/install.sh --uninstall --purge --system
 2. **Privilege checks**  
    `--system` (install to /opt and system-wide symlink) and `--system --service` (system systemd unit) require root. The script checks `id -u` and exits with a clear message (“Run with sudo: sudo $0 --system”) instead of failing partway. Uninstall with `--purge --system` also requires root and is checked before removing anything.
 
-3. **Service switching**  
-   When you install a systemd unit, the script removes the *other* type first: installing a system service stops/disables and removes the invoking user’s user unit (via `SUDO_USER`), and installing a user service leaves any system unit in place but prints a note on how to remove it. You never end up with both user and system units for the same user by accident.
+3. **Service state**
+   An existing unit retains local customizations and enabled state. If its working directory matches the selected installation and it was running, the installer stops it only after candidate validation and restarts it after activation. A previously stopped UI stays stopped. Switching between user and system units requires explicitly removing the old unit.
 
 4. **Update and target dir**  
    `--update` means “reinstall latest.” If you also pass `--dir DIR` or `--system`, that target is used (e.g. `--update --dir /opt/foo` or `sudo ./install.sh --update --system`). So upgrade-in-place is predictable and you don’t overwrite a different install.
@@ -382,7 +404,7 @@ sudo ./scripts/install.sh --uninstall --purge --system
    If no asset matches your OS/arch (RID), the script prints the available asset names so you can pick a different release or report a missing build.
 
 7. **Dependencies**  
-   The script requires `curl`, `jq`, and `unzip`. It checks for `jq` before calling the GitHub API and errors with an install hint. `--service` requires `systemctl` (systemd) and errors on non-systemd systems instead of writing a unit that won’t be used.
+   The script requires `curl`, `jq`, Info-ZIP `unzip`, and standard Linux `timeout`/`stat` utilities. It checks for `jq` before calling the GitHub API and errors with an install hint. `--service` requires `systemctl` (systemd) and errors on non-systemd systems instead of writing a unit that won’t be used.
 
 ---
 
@@ -396,11 +418,11 @@ sudo ./scripts/install.sh --uninstall --purge --system
 
 | Option | Description |
 |--------|-------------|
-| `--trim` | Enable trimming (smaller output; can cause 404/routing issues with Blazor). |
+| `--trim` | Experimental trimming (can break Blazor routing). Restores linker dependencies into a temporary lock file; release builds use the untrimmed checked-in lock. |
 | `--no-clean` | Skip clean before publish (faster; use only if same RID and options as last run). |
 | `-h`, `-?`, `--help` | Show help. |
 
-**RID:** Optional. If omitted, script picks one from `/etc/os-release` and `uname -m` (e.g. Ubuntu 24.04 → `ubuntu.24.04-x64`, Alpine → `linux-musl-x64`, else `linux-x64` / `linux-arm64` / `linux-arm`).
+**RID:** Optional. If omitted, script picks one from `/etc/os-release` and `uname -m` (e.g. Ubuntu 24.04 → `linux-x64`, Alpine → `linux-musl-x64`, else `linux-x64` / `linux-arm64`). The four release RIDs are `linux-x64`, `linux-arm64`, `linux-musl-x64`, and `linux-musl-arm64`; 32-bit ARM is rejected clearly rather than requesting a nonexistent asset.
 
 **Examples:**
 
@@ -409,7 +431,7 @@ sudo ./scripts/install.sh --uninstall --purge --system
 ./scripts/publish-self-contained.sh
 
 # Publish for a specific RID
-./scripts/publish-self-contained.sh ubuntu.24.04-x64
+./scripts/publish-self-contained.sh linux-x64
 ./scripts/publish-self-contained.sh linux-arm64
 ./scripts/publish-self-contained.sh linux-musl-x64
 
@@ -417,7 +439,7 @@ sudo ./scripts/install.sh --uninstall --purge --system
 ./scripts/publish-self-contained.sh --trim linux-x64
 
 # Skip clean for a faster rebuild
-./scripts/publish-self-contained.sh --no-clean ubuntu.24.04-x64
+./scripts/publish-self-contained.sh --no-clean linux-x64
 ```
 
 **Output:** `src/DnsmasqWebUI/bin/Release/net10.0/<RID>/publish/`
@@ -426,7 +448,7 @@ sudo ./scripts/install.sh --uninstall --purge --system
 
 ### scripts/prepare-test-mount.sh
 
-**Purpose:** Prepare the testdata mount and optionally start or stop the Docker test harness (app + dnsmasq + DHCP clients). Syncs a source dir (default: `testdata`) into a mount dir (default: `testdata-mount`), then runs `docker compose -f docker-compose.test.yml up -d` (or only prepares the mount with `--prepare-only`). Fixture sync skips `leases` and app-managed filenames (`zz-dnsmasq-webui.conf`, `zz-dnsmasq-webui.hosts`) so rebuilds keep DHCP state and UI-written files unless you pass `--clear` or `--reset-managed`. By default the script resolves and uses the **latest stable upstream dnsmasq version** when building images; you can pin a specific version (or use the distro package) for compatibility testing.
+**Purpose:** Prepare the testdata mount and optionally start or stop the Docker test harness (app + dnsmasq + DHCP clients). Syncs a source dir (default: `testdata`) into a mount dir (default: `testdata-mount`), then runs `docker compose -f docker-compose.test.yml up -d` (or only prepares the mount with `--prepare-only`). Fixture sync skips `leases` and app-managed filenames (`zz-dnsmasq-webui.conf`, `zz-dnsmasq-webui.hosts`) so rebuilds keep DHCP state and UI-written files unless you pass `--clear` or `--reset-managed`. To keep clear/tidy safe, a custom mount must be inside this checkout, `/tmp`, or `/var/tmp`; source, checkout, home, and system directories are rejected. By default the script resolves and uses the **latest stable upstream dnsmasq version** when building images; you can pin a specific version (or use the distro package) for compatibility testing.
 
 **Usage:** `./scripts/prepare-test-mount.sh [OPTIONS] [--]`
 
@@ -487,15 +509,51 @@ sudo ./scripts/install.sh --uninstall --purge --system
 
 **Purpose:** Run an isolated Docker end-to-end smoke test. It creates a temporary mount and Compose project, seeds a managed config/hosts overlay before dnsmasq starts, then verifies the startup restart made it live through real DNS queries. It also checks the API config load order, effective managed overlay, and Hosts source inventory. It never changes `testdata-mount` or the normal harness project.
 
-**Usage:** `./scripts/smoke-test-harness.sh [--keep]`
+**Usage:** `./scripts/smoke-test-harness.sh [--dnsmasq-version VERSION] [--dnsmasq-features default|dnssec-nftset] [--app-umask 0077] [--fresh-managed-hosts] [--timeout SECONDS] [--keep]`
 
 ```bash
 # Build the current checkout and run the full isolated smoke test
 ./scripts/smoke-test-harness.sh
 
+# Fixed minimum and current regression targets
+./scripts/smoke-test-harness.sh --dnsmasq-version 2.91
+./scripts/smoke-test-harness.sh --dnsmasq-version 2.93 --dnsmasq-features dnssec-nftset
+
+# Report the distro package and verify minimum-version enforcement
+./scripts/smoke-test-harness.sh --dnsmasq-version distro
+
+# Explicit discovery: resolve and report the latest upstream version
+./scripts/smoke-test-harness.sh --dnsmasq-version latest
+
 # Retain the temporary project/mount for debugging
 ./scripts/smoke-test-harness.sh --keep
+
+# Prove startup creates a new readable Hosts file while the application itself
+# runs with a restrictive umask (not merely the caller shell)
+./scripts/smoke-test-harness.sh --app-umask 0077 --fresh-managed-hosts
 ```
+
+---
+
+### Browser-to-DNS acceptance tests
+
+Run the Playwright workflows against a fresh, disposable real-dnsmasq fixture:
+
+```bash
+./scripts/run-browser-tests.sh --dnsmasq-version 2.93
+```
+
+The runner is deliberately separate from the normal solution test run. It creates a unique
+`/tmp/dnsmasq-webui-smoke.*` mount and Compose project, refuses `TESTDATA_MOUNT`, tests both the
+direct application URL and an authenticated reverse proxy at `/dns/`, and removes only that
+temporary fixture by default. It verifies managed Hosts, configuration restart, cross-page staged
+DNS/DHCP/Hosts saving, stale-draft conflict handling, rollback after a controlled failed apply,
+Retry recovery, navigation protection, and path-base links/downloads. Use `--keep` to retain the
+isolated fixture and inspect its reported project, mount, and rendered Compose file.
+
+The standalone project is intentionally outside `DnsmasqWebUI.sln`; after dependency lock files
+have been restored, the runner uses locked restore, builds it, installs Chromium, and collects
+TRX, traces, screenshots, Compose logs, and managed-file metadata in `artifacts/browser/`.
 
 ---
 
@@ -561,7 +619,7 @@ Run from the repo root. Writes one `.html` file per option that appears in the m
 
 ## Development and test harness
 
-**Prerequisites:** .NET 9 SDK. Docker (and Docker Compose) for the test harness.
+**Prerequisites:** .NET 10 SDK 10.0.404 (pinned in `global.json`; latest patch within that feature band is allowed) and runtime 10.0.15. Docker (and Docker Compose) for the test harness.
 
 **Build and run locally:**
 
@@ -592,7 +650,18 @@ For a disposable end-to-end verification (including that a managed overlay is li
 dotnet test
 ```
 
-Run from the repo root or the solution path. Tests do not require Docker.
+Run from the repo root or the solution path. Tests do not require Docker. Dependency lock files are checked in and `NuGet.Config` selects the public NuGet feed; use `dotnet restore --locked-mode` to verify them. Update lock files deliberately when changing package references.
+
+Delivery regressions run without systemd or live DNS:
+
+```bash
+./scripts/test-shell.sh
+TEST_SHELL=/bin/dash ./scripts/test-shell.sh
+```
+
+CI runs the Release tests and shell checks under dash and BusyBox ash. Its DNS matrix uses pinned 2.91 and 2.93 source builds, a 2.93 DNSSEC/nftset build, and the distro package. A distro package below 2.91 must be rejected rather than silently bypassing the minimum version. The feature fixture checks compiled support and configuration syntax; it does not validate an external DNSSEC trust chain or change host nftables rules. Smoke fixtures explicitly set readable permissions and run the **container application process** with umask `0077`.
+
+The manual **Validate** workflow also provides a latest-upstream discovery run and records the resolved version. Release packaging depends on validation, checks all four expected archives, and publishes `SHA256SUMS`. `scripts/verify-publish.sh RID PUBLISH_DIR [VERSION]` checks payload completeness and runs `--version` in a matching glibc/musl container. Arm64 release jobs use GitHub's native `ubuntu-24.04-arm` runners rather than QEMU, which .NET does not support as a product-runtime validation environment. This is a packaged-runtime check with native dependencies (including ICU), not a complete UI/DNS integration test on each architecture. GitHub workflows run only after the changes are pushed.
 
 <!-- SUGGESTED SCREENSHOT: BROWSER SHOWING UI AGAINST TEST HARNESS -->
 

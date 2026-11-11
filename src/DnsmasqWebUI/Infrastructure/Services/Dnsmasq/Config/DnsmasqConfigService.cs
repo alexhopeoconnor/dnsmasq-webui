@@ -4,6 +4,7 @@ using DnsmasqWebUI.Infrastructure.Serialization;
 using DnsmasqWebUI.Infrastructure.Serialization.Abstractions;
 using DnsmasqWebUI.Infrastructure.Serialization.Parsers.DnsmasqConfig;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config.Abstractions;
+using DnsmasqWebUI.Infrastructure.Services.Common.Files;
 using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig.Metadata;
 using DnsmasqWebUI.Models.Config;
 using DnsmasqWebUI.Models.Contracts;
@@ -132,14 +133,11 @@ public class DnsmasqConfigService : IDnsmasqConfigService
     }
 
     /// <summary>Creates the managed hosts file empty if it does not exist, so dnsmasq does not error when we add addn-hosts=&lt;path&gt; to the managed config.</summary>
-    private static void EnsureManagedHostsFileExists(string? managedHostsPath)
+    private static async Task EnsureManagedHostsFileExistsAsync(string? managedHostsPath, CancellationToken ct)
     {
         if (string.IsNullOrEmpty(managedHostsPath) || File.Exists(managedHostsPath))
             return;
-        var dir = Path.GetDirectoryName(managedHostsPath);
-        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-            Directory.CreateDirectory(dir);
-        File.WriteAllText(managedHostsPath, "", DnsmasqFileEncoding.Utf8NoBom);
+        await AtomicFileWriter.WriteAllBytesAsync(managedHostsPath, ReadOnlyMemory<byte>.Empty, ct);
     }
 
     public async Task WriteDhcpHostsAsync(IReadOnlyList<DhcpHostEntry> entries, CancellationToken ct = default)
@@ -160,10 +158,6 @@ public class DnsmasqConfigService : IDnsmasqConfigService
                     throw new ArgumentException($"MAC {mac} is already defined in {sourcePath}. Remove it from that file or use a different MAC.");
             }
         }
-
-        var dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-            Directory.CreateDirectory(dir);
 
         IReadOnlyList<string> rawLines;
         if (File.Exists(path))
@@ -198,7 +192,7 @@ public class DnsmasqConfigService : IDnsmasqConfigService
             output.Add(DnsmasqConfDhcpHostLineParser.ToLine(entry));
 
         await WriteAllLinesAtomicallyAsync(path, output, ct);
-        EnsureManagedHostsFileExists(set.ManagedHostsFilePath);
+        await EnsureManagedHostsFileExistsAsync(set.ManagedHostsFilePath, ct);
 
         var writtenLines = DnsmasqConfFileLineParser.ParseFile(output).ToList();
         var effectiveHostsPathDhcp = writtenLines.OfType<AddnHostsLine>().FirstOrDefault()?.AddnHostsPath ?? "";
@@ -462,16 +456,12 @@ public class DnsmasqConfigService : IDnsmasqConfigService
         if (string.IsNullOrEmpty(path))
             throw new InvalidOperationException("No managed file path (main config has no conf-dir). Cannot write managed config.");
 
-        var dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-            Directory.CreateDirectory(dir);
-
         var list = lines.ToList();
         EnsureManagedConfigInvariants(list, set.ManagedHostsFilePath);
         var output = list.Select(DnsmasqConfFileLineParser.ToLine).ToList();
 
         await WriteAllLinesAtomicallyAsync(path, output, ct);
-        EnsureManagedHostsFileExists(set.ManagedHostsFilePath);
+        await EnsureManagedHostsFileExistsAsync(set.ManagedHostsFilePath, ct);
         var effectiveHostsPath = list.OfType<AddnHostsLine>().FirstOrDefault()?.AddnHostsPath ?? "";
         _configSetCache.NotifyWeWroteManagedConfig(new ManagedConfigContent(list, effectiveHostsPath));
         _logger.LogInformation("Wrote managed config file: {Path}", path);
@@ -483,24 +473,7 @@ public class DnsmasqConfigService : IDnsmasqConfigService
     /// workflows, so a fixed <c>.tmp</c> name could still let concurrent callers overwrite or
     /// move one another's work.
     /// </summary>
-    private static async Task WriteAllLinesAtomicallyAsync(string path, IReadOnlyList<string> lines, CancellationToken ct)
-    {
-        var directory = Path.GetDirectoryName(path);
-        var temporaryPath = Path.Combine(
-            string.IsNullOrWhiteSpace(directory) ? Directory.GetCurrentDirectory() : directory,
-            $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
-
-        try
-        {
-            await File.WriteAllLinesAsync(temporaryPath, lines, DnsmasqFileEncoding.Utf8NoBom, ct);
-            // A same-directory move prevents readers from observing a partially written config.
-            File.Move(temporaryPath, path, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(temporaryPath))
-                File.Delete(temporaryPath);
-        }
-    }
+    private static Task WriteAllLinesAtomicallyAsync(string path, IReadOnlyList<string> lines, CancellationToken ct) =>
+        AtomicFileWriter.WriteAllLinesAsync(path, lines, ct);
 
 }

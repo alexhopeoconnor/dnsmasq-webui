@@ -1,4 +1,4 @@
-using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config.Abstractions;
+using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Queries.Abstractions;
 using DnsmasqWebUI.Models.Dhcp;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
@@ -9,12 +9,12 @@ namespace DnsmasqWebUI.Controllers;
 [Route("api/[controller]")]
 public class DhcpController : ControllerBase
 {
-    private readonly IDnsmasqConfigService _configService;
+    private readonly IDhcpHostsQueryService _dhcpHostsQueryService;
     private readonly ILogger<DhcpController> _logger;
 
-    public DhcpController(IDnsmasqConfigService configService, ILogger<DhcpController> logger)
+    public DhcpController(IDhcpHostsQueryService dhcpHostsQueryService, ILogger<DhcpController> logger)
     {
-        _configService = configService;
+        _dhcpHostsQueryService = dhcpHostsQueryService;
         _logger = logger;
     }
 
@@ -24,7 +24,7 @@ public class DhcpController : ControllerBase
         try
         {
             _logger.LogDebug("Get DHCP hosts");
-            var entries = await _configService.ReadDhcpHostsAsync(ct);
+            var entries = await _dhcpHostsQueryService.GetAsync(ct);
             return Ok(entries);
         }
         catch (Exception ex)

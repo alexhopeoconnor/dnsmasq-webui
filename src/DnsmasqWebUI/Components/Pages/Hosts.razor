@@ -1,5 +1,4 @@
 @page "/hosts"
-@rendermode InteractiveServer
 @namespace DnsmasqWebUI.Components.Pages
 @using DnsmasqWebUI.Models.Dnsmasq
 @using DnsmasqWebUI.Models.Dnsmasq.EffectiveConfig
@@ -23,19 +22,31 @@
 @inject IJSRuntime JSRuntime
 @inject INotificationService NotificationService
 @inject IOptions<ApplicationOptions> AppOptions
+@inject DnsmasqWebUI.Infrastructure.Services.UI.UnsavedWork.Abstractions.IUnsavedWorkRegistry UnsavedWork
 <PageTitle>Hosts | @AppTitle</PageTitle>
 
 <div class="hosts-page">
 <h1 class="page-title">Hosts Configuration</h1>
 
-@if (_status == null)
+@if (_error != null)
+{
+    <div class="alert @(_showingStaleData ? "alert-warning" : "alert-danger")" role="@(_showingStaleData ? "status" : "alert")">
+        @_error
+        @if (_loadFailed)
+        {
+            <button type="button" class="btn btn-sm @(_showingStaleData ? "btn-outline-warning" : "btn-outline-danger") ms-2" @onclick="RefreshHostsAsync" disabled="@_refreshing">Retry</button>
+        }
+    </div>
+}
+
+@if (_status == null && _loading)
 {
     <p class="d-flex align-items-center gap-2">
         <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
         Loading...
     </p>
 }
-else
+else if (_status != null)
 {
     var draftProjection = GetDraftProjection();
     var pageState = draftProjection.PageState;
@@ -49,7 +60,15 @@ else
         <EffectiveConfigSection Status="_status" Context="EffectiveConfigContext.Hosts" ShowSearchBox="true" OnSaveCompleted="RefreshStatusAsync" />
     </section>
 
-    @if (!pageState.ManagedHostsAvailable)
+    @if (ManagedHostsDestinationChanged)
+    {
+        <div class="alert alert-warning" role="alert">
+            The managed hosts destination changed. Your existing draft has been preserved.
+            Discard that draft before editing the new destination.
+            <button type="button" class="btn btn-sm btn-outline-secondary ms-2" @onclick="Session.Draft.RevertManagedHostsDraft">Discard hosts draft</button>
+        </div>
+    }
+    else if (!pageState.ManagedHostsAvailable)
     {
         <div class="alert alert-warning">
             <p class="mb-0">@pageState.ManagedHostsUnavailableReason</p>
@@ -65,11 +84,6 @@ else
         {
             <div class="alert alert-warning">Dnsmasq service appears to be <strong>@_status.DnsmasqStatus</strong>. Save will update the file but reload may fail until the service is fixed.</div>
         }
-        @if (_error != null)
-        {
-            <div class="alert alert-danger">@_error</div>
-        }
-
         <section class="page-section">
             <h2 class="page-section-title mb-3">Hosts entries</h2>
 
@@ -126,6 +140,7 @@ else
             {
                 <details class="hosts-source-health mb-3">
                     <summary>Host source health (@hostSources.Count source@(hostSources.Count == 1 ? "" : "s"))</summary>
+                    <p class="small text-muted mt-2 mb-2">This is the application's configuration/file inventory. “Configured active” means the parsed dnsmasq configuration references the source; it does not prove dnsmasq successfully opened it or that a DNS query resolved from it.</p>
                     <div class="hosts-source-health__list mt-2">
                         @foreach (var source in hostSources.OrderBy(s => s.LoadOrder))
                         {
@@ -136,7 +151,7 @@ else
                                 {
                                     <span class="badge text-bg-light border">directory</span>
                                 }
-                                <span class="badge @(source.IsActive ? "text-bg-success" : "text-bg-secondary")">@(source.IsActive ? "active" : "inactive")</span>
+                                <span class="badge @(source.IsActive ? "text-bg-success" : "text-bg-secondary")">@(source.IsActive ? "configured active" : "inactive")</span>
                                 @if (!source.IsDirectory)
                                 {
                                     <span class="text-muted small">@source.EntryCount @(source.EntryCount == 1 ? "entry" : "entries")</span>
@@ -232,6 +247,7 @@ else
                                                     @if (IsManagedEditableGroup(group))
                                                     {
                                                         <div class="hosts-group-header__managed-actions @(IsInlineEditing || ManagedSelectionCount > 0 ? "hosts-group-header__managed-actions--visible" : "hosts-group-header__managed-actions--hidden")"
+                                                             @ref="_editingActionsRef"
                                                              role="group"
                                                              aria-label="@(IsInlineEditing ? "Save or finish editing this row" : "Managed hosts row actions")">
                                                             @if (IsInlineEditing)
@@ -239,12 +255,14 @@ else
                                                                 <button type="button"
                                                                         class="btn hosts-managed-action-btn hosts-managed-action-btn--save"
                                                                         title="Save this row"
+                                                                        @onfocusout="OnEditingRowFocusOut"
                                                                         @onclick="OnManagedHeaderSaveAsync">
                                                                     <i class="bi bi-check-lg" aria-hidden="true"></i><span>Save</span>
                                                                 </button>
                                                                 <button type="button"
                                                                         class="btn hosts-managed-action-btn hosts-managed-action-btn--cancel"
                                                                         title="Discard this row edit"
+                                                                        @onfocusout="OnEditingRowFocusOut"
                                                                         @onclick="OnManagedHeaderCancelAsync">
                                                                     <i class="bi bi-x-lg" aria-hidden="true"></i><span>Cancel</span>
                                                                 </button>
@@ -304,6 +322,7 @@ else
                                                                    aria-invalid="@(_showHostFieldValidation && CurrentAddressFieldErrors.Count > 0 ? "true" : null)"
                                                                    @bind="_editAddress"
                                                                    @bind:event="oninput"
+                                                                   @bind:after="MarkInlineEditDirty"
                                                                    @onkeydown="OnEditFieldKeyDown"
                                                                    @onkeydown:stopPropagation="true"
                                                                    autofocus />
@@ -315,6 +334,7 @@ else
                                                                    aria-invalid="@(_showHostFieldValidation && CurrentHostnameFieldErrors.Count > 0 ? "true" : null)"
                                                                    @bind="_editNames"
                                                                    @bind:event="oninput"
+                                                                   @bind:after="MarkInlineEditDirty"
                                                                    @onkeydown="OnEditFieldKeyDown"
                                                                    @onkeydown:stopPropagation="true" />
                                                         </td>
@@ -331,6 +351,7 @@ else
                                                                    title="Saved after # on the same line as this entry (inline hosts comment)."
                                                                    @bind="_editInlineComment"
                                                                    @bind:event="oninput"
+                                                                   @bind:after="MarkInlineEditDirty"
                                                                    @onkeydown="OnEditFieldKeyDown"
                                                                    @onkeydown:stopPropagation="true" />
                                                         </td>
@@ -493,7 +514,13 @@ else
     private IReadOnlyList<HostSource> _hostSources = Array.Empty<HostSource>();
     private List<HostEntry> _baselineManagedEntries = new();
     private string? _error;
+    private bool _loadFailed;
+    private bool _loading = true;
+    private bool _showingStaleData;
     private bool _refreshing;
+    private readonly CancellationTokenSource _disposeCts = new();
+    private CancellationTokenSource? _activeLoadCts;
+    private bool _disposed;
 
     private string _search = "";
     /// <summary>Empty = all hosts files; otherwise matches <see cref="HostsPageRow.SourcePath"/>.</summary>
@@ -505,7 +532,13 @@ else
     private string _editAddress = "";
     private string _editNames = "";
     private string _editInlineComment = "";
+    private DnsmasqWebUI.Infrastructure.Services.UI.UnsavedWork.Abstractions.ILocalUnsavedWorkRegistration? _localUnsavedWork;
     private ElementReference _editingRowRef;
+    // The Save and Cancel controls sit in the managed-source header rather than the
+    // editable table row. They are nevertheless part of the active inline editor:
+    // moving focus from a field to either control must not auto-finish the row before
+    // its click handler receives the command.
+    private ElementReference _editingActionsRef;
     private ElementReference _editAddressInputRef;
     private IJSObjectReference? _hostsTableScrollCueModule;
     private bool _showRemoveHostsModal;
@@ -516,8 +549,12 @@ else
     /// <summary>When false, invalid state is hidden until the first blur, Escape, or Enter.</summary>
     private bool _showHostFieldValidation;
 
+    private bool ManagedHostsDestinationChanged => Session.Draft.ManagedHostsDraft is { } draft &&
+        !string.Equals(draft.ManagedHostsFilePath, _status?.ManagedHostsFilePath, StringComparison.Ordinal);
+
     private IReadOnlyList<HostEntry> CurrentManagedEntries =>
-        Session.Draft.ManagedHostsDraft?.NewEntries ?? _baselineManagedEntries;
+        !ManagedHostsDestinationChanged && Session.Draft.ManagedHostsDraft is { } draft
+            ? draft.NewEntries : _baselineManagedEntries;
 
     private IReadOnlyList<HostsPageGroup>? _visibleGroupsCache;
     private object? _visibleGroupsCacheRowsRef;
@@ -1035,7 +1072,11 @@ else
         _editNames = "";
         _editInlineComment = "";
         _showHostFieldValidation = false;
+        _localUnsavedWork?.SetDirty(false);
     }
+
+    private void MarkInlineEditDirty() =>
+        _localUnsavedWork?.SetDirty(IsInlineEditing);
 
     private void RevealHostFieldValidation() => _showHostFieldValidation = true;
 
@@ -1132,7 +1173,10 @@ else
                 if (recentCueInteraction)
                     return;
 
-                outside = await _hostsTableScrollCueModule.InvokeAsync<bool>("isFocusOutsideElement", _editingRowRef);
+                outside = await _hostsTableScrollCueModule.InvokeAsync<bool>(
+                    "isFocusOutsideElement",
+                    _editingRowRef,
+                    _editingActionsRef);
             }
             catch (Exception ex) when (ex is JSDisconnectedException or JSException or ObjectDisposedException or TaskCanceledException)
             {
@@ -1272,10 +1316,10 @@ else
         return (MarkupString)System.Net.WebUtility.HtmlEncode(string.Join(", ", _status.AddnHostsPaths));
     }
 
-    protected override async Task OnInitializedAsync()
+    protected override void OnInitialized()
     {
+        _localUnsavedWork = UnsavedWork.RegisterLocalEditor();
         Session.Changed += OnSessionChanged;
-        await Load();
     }
 
     private void OnSessionChanged()
@@ -1292,10 +1336,19 @@ else
     {
         if (firstRender)
         {
+            // Do not await file and status I/O while the interactive component is being
+            // server-prerendered. A direct request must return the loading state so the
+            // browser can establish its circuit; the first interactive render owns the
+            // initial read just like the DHCP and dashboard pages do.
+            // Start I/O outside the renderer callback. The load method marshals its final UI
+            // notification through InvokeAsync; awaiting it from this callback would retain the
+            // circuit dispatcher that its status-read continuation needs.
+            _ = LoadAsync();
+
             _hostsTableScrollCueModule = await JSRuntime.InvokeAsyncSafe<IJSObjectReference>(
                 "import",
                 default,
-                "/js/modules/table-scroll-cue.js");
+                "./js/modules/table-scroll-cue.js");
             if (_hostsTableScrollCueModule != null)
                 await _hostsTableScrollCueModule.InvokeVoidAsyncSafe("initTableScrollCue");
         }
@@ -1328,66 +1381,78 @@ else
     {
         if (_refreshing)
             return;
-        _refreshing = true;
-        try
-        {
-            await Load();
-            await InvokeAsync(StateHasChanged);
-        }
-        catch { /* Load already captures user-facing errors. */ }
-        finally
-        {
-            _refreshing = false;
-            await InvokeAsync(StateHasChanged);
-        }
+        await LoadAsync();
     }
 
-    private void ReconcileManagedHostsDraftAfterLoad()
+    private async Task LoadAsync()
     {
-        if (_status == null || string.IsNullOrWhiteSpace(_status.ManagedHostsFilePath))
+        if (_disposed)
             return;
-        var draft = Session.Draft.ManagedHostsDraft;
-        if (draft == null)
-            return;
-        if (!string.Equals(draft.ManagedHostsFilePath, _status.ManagedHostsFilePath, StringComparison.Ordinal))
-            return;
-        Session.Draft.SetManagedHostsDraft(
-            CloneEntries(_baselineManagedEntries),
-            CloneEntries(draft.NewEntries),
-            _status.ManagedHostsFilePath);
-    }
 
-    private async Task Load()
-    {
+        var request = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        var previous = Interlocked.Exchange(ref _activeLoadCts, request);
+        previous?.Cancel();
+        var hadStatus = _status != null;
+
+        _loading = true;
+        _refreshing = hadStatus;
         _error = null;
+        _loadFailed = false;
+        _showingStaleData = false;
         try
         {
-            _status = await StatusClient.GetStatusAsync();
-            _baselineManagedEntries = (await HostsClient.GetHostsAsync()).ToList();
+            var nextStatus = await StatusClient.GetStatusAsync(request.Token);
+            if (!IsCurrentLoad(request))
+                return;
+            var nextManagedEntries = (await HostsClient.GetHostsAsync(request.Token)).ToList();
+            if (!IsCurrentLoad(request))
+                return;
+
+            IReadOnlyList<HostSource> nextSources;
             try
             {
-                _hostSources = await HostsClient.GetSourcesAsync();
+                nextSources = await HostsClient.GetSourcesAsync(request.Token);
+            }
+            catch (OperationCanceledException) when (request.IsCancellationRequested)
+            {
+                return;
             }
             catch
             {
                 // The table remains usable when a newer server source-inventory endpoint is unavailable.
-                _hostSources = Array.Empty<HostSource>();
+                nextSources = Array.Empty<HostSource>();
             }
 
+            IReadOnlyList<HostsPageRow> nextRestRows;
+            if (nextStatus?.EffectiveConfig != null && !string.IsNullOrEmpty(nextStatus.ManagedHostsFilePath))
+            {
+                var expandHosts = nextStatus.EffectiveConfig.ExpandHosts;
+                var noHosts = nextStatus.NoHosts;
+                var fromApi = await HostsClient.GetUnifiedRowsAsync(expandHosts, noHosts, nextStatus.ManagedHostsFilePath, request.Token);
+                if (!IsCurrentLoad(request))
+                    return;
+                nextRestRows = fromApi.Where(r => r.SourceKind != HostsRowSourceKind.Managed).ToList();
+            }
+            else
+            {
+                nextRestRows = Array.Empty<HostsPageRow>();
+                nextSources = Array.Empty<HostSource>();
+            }
+
+            if (!IsCurrentLoad(request))
+                return;
+            _status = nextStatus;
+            _baselineManagedEntries = nextManagedEntries;
+            _hostSources = nextSources;
+            _restUnifiedRows = nextRestRows.ToList();
             if (_status?.EffectiveConfig != null && !string.IsNullOrEmpty(_status.ManagedHostsFilePath))
             {
-                var expandHosts = _status.EffectiveConfig.ExpandHosts;
-                var noHosts = _status.NoHosts;
-                var fromApi = await HostsClient.GetUnifiedRowsAsync(expandHosts, noHosts, _status.ManagedHostsFilePath);
-                _restUnifiedRows = fromApi.Where(r => r.SourceKind != HostsRowSourceKind.Managed).ToList();
-                ReconcileManagedHostsDraftAfterLoad();
+                // Keep a pending draft's original baseline for save-time conflict checks.
                 RebuildManagedOverlay();
             }
             else
             {
-                _restUnifiedRows = new List<HostsPageRow>();
                 _unifiedRows = Array.Empty<HostsPageRow>();
-                _hostSources = Array.Empty<HostSource>();
             }
 
             NormalizeSourceFileFilterIfStale();
@@ -1396,11 +1461,38 @@ else
             _selectionAnchorRowId = null;
             _showRemoveHostsModal = false;
         }
+        catch (OperationCanceledException) when (request.IsCancellationRequested)
+        {
+            // A newer read or disposal owns the page state.
+        }
         catch (Exception ex)
         {
-            _error = ex.Message;
+            if (IsCurrentLoad(request))
+            {
+                _loadFailed = true;
+                _showingStaleData = hadStatus;
+                _error = hadStatus
+                    ? $"Could not refresh Hosts configuration. Showing previously loaded data. Try again. {ex.Message}"
+                    : $"Could not load Hosts configuration. Try again. {ex.Message}";
+            }
+        }
+        finally
+        {
+            var isCurrent = ReferenceEquals(_activeLoadCts, request);
+            if (isCurrent)
+            {
+                _activeLoadCts = null;
+                _loading = false;
+                _refreshing = false;
+                if (!_disposed)
+                    await InvokeAsync(StateHasChanged);
+            }
+            request.Dispose();
         }
     }
+
+    private bool IsCurrentLoad(CancellationTokenSource request) =>
+        !_disposed && !request.IsCancellationRequested && ReferenceEquals(_activeLoadCts, request);
 
     private void RebuildManagedOverlay()
     {
@@ -1473,8 +1565,14 @@ else
 
     public async ValueTask DisposeAsync()
     {
+        _disposed = true;
+        _disposeCts.Cancel();
+        _activeLoadCts?.Cancel();
         Session.Changed -= OnSessionChanged;
+        _localUnsavedWork?.Dispose();
+        _localUnsavedWork = null;
         await CleanupHostsTableScrollCueAsync();
+        _disposeCts.Dispose();
     }
 
     private async Task CleanupHostsTableScrollCueAsync()

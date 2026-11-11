@@ -1,0 +1,350 @@
+#!/usr/bin/env sh
+# Run browser acceptance tests against a fresh disposable dnsmasq harness.
+#
+# Unlike the ordinary compose workflow, this script always delegates fixture creation to the
+# isolated smoke harness. It never reads or writes testdata-mount and only removes a validated
+# /tmp/dnsmasq-webui-smoke.* directory that it created for this run.
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+SMOKE_SCRIPT="$SCRIPT_DIR/smoke-test-harness.sh"
+PROXY_COMPOSE="$REPO_ROOT/docker-compose.browser-proxy.yml"
+BROWSER_PROJECT_FILE="$REPO_ROOT/src/DnsmasqWebUI.BrowserTests/DnsmasqWebUI.BrowserTests.csproj"
+BROWSER_PROJECT_DIR="$REPO_ROOT/src/DnsmasqWebUI.BrowserTests"
+BROWSER_DNS_QUERY="$SCRIPT_DIR/browser-dns-query.sh"
+BROWSER_RETRY_FAULT="$SCRIPT_DIR/browser-arm-retry-fault.sh"
+BROWSER_APPLY_FAILURE="$SCRIPT_DIR/browser-arm-apply-failure.sh"
+ARTIFACT_ROOT=${DNSMASQ_WEBUI_BROWSER_ARTIFACTS:-"$REPO_ROOT/artifacts/browser"}
+# Browser tests run from their build output directory. Normalize a caller-provided relative
+# artifact path before forwarding it so traces stay with the harness evidence rather than
+# being hidden beneath bin/.
+case "$ARTIFACT_ROOT" in
+  /*) ;;
+  *) ARTIFACT_ROOT="$REPO_ROOT/$ARTIFACT_ROOT" ;;
+esac
+DNSMASQ_VERSION=${DNSMASQ_WEBUI_BROWSER_DNSMASQ_VERSION:-2.93}
+DNSMASQ_FEATURES=${DNSMASQ_WEBUI_BROWSER_DNSMASQ_FEATURES:-default}
+APP_UMASK=${DNSMASQ_WEBUI_BROWSER_APP_UMASK:-0077}
+KEEP=false
+INSTALL_BROWSER=true
+BROWSER_PROJECT=""
+BROWSER_MOUNT=""
+BROWSER_COMPOSE=""
+BROWSER_NETWORK=""
+PROXY_PROJECT=""
+COMPOSE_COMMAND=""
+DNS_ADDRESS=""
+STATUS_FAULT_MARKER="/data/.dnsmasq-webui-browser-status-fault"
+APP_PATH_BASE="/dns"
+APPLY_FAILURE_COMMAND=""
+RETRY_FAULT_COMMAND=""
+PROXY_URL=""
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/run-browser-tests.sh [OPTIONS]
+
+Create an isolated Docker dnsmasq fixture, run direct and authenticated /dns proxy browser
+workflows, collect diagnostics, then remove the temporary fixture.
+
+Options:
+  --keep                     Retain the isolated containers and /tmp mount after the run.
+  --skip-browser-install     Do not run the generated Playwright Chromium installer.
+  --dnsmasq-version VERSION  Fixed daemon version (default: 2.93).
+  --dnsmasq-features PROFILE default or dnssec-nftset (default: default).
+  --app-umask MODE           Application umask passed to the isolated harness (default: 0077).
+  -h, --help                 Show this help.
+
+The script refuses TESTDATA_MOUNT because browser tests must never use the ordinary mount.
+EOF
+}
+
+fail() {
+  printf '%s\n' "Browser acceptance tests: $*" >&2
+  exit 1
+}
+
+require_command() {
+  command -v "$1" >/dev/null 2>&1 || fail "required command is not available: $1"
+}
+
+shell_quote() {
+  # The generated commands are passed to /bin/sh by the .NET fixture. Quote every dynamic
+  # value because project names, compose paths and test names are not shell syntax.
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\"'\"'/g")"
+}
+
+safe_mount() {
+  case "$1" in
+    /tmp/dnsmasq-webui-smoke.*) return 0 ;;
+    *) fail "refusing a non-disposable harness mount: $1" ;;
+  esac
+}
+
+remove_disposable_mount() {
+  safe_mount "$1"
+  # The application runs as an unprivileged container user, so some fixture files can be
+  # unreadable or undeletable by the invoking host user. Remove only the validated disposable
+  # mount contents through a short-lived container, then remove its now-empty parent directory.
+  docker run --rm -v "$1:/target" alpine:3.20 sh -c \
+    'find /target -mindepth 1 -depth -delete' >/dev/null 2>&1 || {
+      printf '%s\n' "Browser acceptance tests: could not remove disposable mount $1" >&2
+      return 1
+    }
+  rmdir "$1" >/dev/null 2>&1 || {
+    printf '%s\n' "Browser acceptance tests: could not remove empty disposable mount $1" >&2
+    return 1
+  }
+}
+
+capture_harness_artifacts() {
+  [ -n "$BROWSER_PROJECT" ] || return 0
+  [ -f "$BROWSER_COMPOSE" ] || return 0
+  mkdir -p "$ARTIFACT_ROOT"
+  docker compose -p "$BROWSER_PROJECT" -f "$BROWSER_COMPOSE" logs --no-color > "$ARTIFACT_ROOT/harness.log" 2>&1 || true
+  docker compose -p "$BROWSER_PROJECT" -f "$BROWSER_COMPOSE" ps > "$ARTIFACT_ROOT/harness-ps.txt" 2>&1 || true
+  docker compose -p "$BROWSER_PROJECT" -f "$BROWSER_COMPOSE" exec -T app sh -c \
+    'stat -c "%n mode=%a uid=%u gid=%g" /data/zz-dnsmasq-webui.conf /data/zz-dnsmasq-webui.hosts 2>&1 || true' \
+    > "$ARTIFACT_ROOT/harness-file-metadata.txt" 2>&1 || true
+  if [ -n "$PROXY_PROJECT" ]; then
+    DNSMASQ_WEBUI_BROWSER_NETWORK="$BROWSER_NETWORK" \
+      docker compose -p "$PROXY_PROJECT" -f "$PROXY_COMPOSE" logs --no-color > "$ARTIFACT_ROOT/proxy.log" 2>&1 || true
+  fi
+}
+
+cleanup() {
+  capture_harness_artifacts
+
+  if [ "$KEEP" = true ]; then
+    if [ -n "$BROWSER_PROJECT" ]; then
+      printf '%s\n' "Retained browser fixture: project=$BROWSER_PROJECT mount=$BROWSER_MOUNT compose=$BROWSER_COMPOSE"
+    fi
+    return
+  fi
+
+  if [ -n "$PROXY_PROJECT" ]; then
+    DNSMASQ_WEBUI_BROWSER_NETWORK="$BROWSER_NETWORK" \
+      docker compose -p "$PROXY_PROJECT" -f "$PROXY_COMPOSE" down --remove-orphans >/dev/null 2>&1 || true
+  fi
+  if [ -n "$BROWSER_PROJECT" ] && [ -f "$BROWSER_COMPOSE" ]; then
+    docker compose -p "$BROWSER_PROJECT" -f "$BROWSER_COMPOSE" down --remove-orphans >/dev/null 2>&1 || true
+  fi
+  if [ -n "$BROWSER_NETWORK" ]; then
+    docker network rm "$BROWSER_NETWORK" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$BROWSER_MOUNT" ]; then
+    remove_disposable_mount "$BROWSER_MOUNT" || true
+  fi
+}
+
+wait_for_proxy() {
+  proxy_url=$1
+  elapsed=0
+  while [ "$elapsed" -lt 60 ]; do
+    if curl --fail --silent --show-error --user browser:browser-password "$proxy_url/healthz/ready" | grep -F '"status":"ok"' >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  return 1
+}
+
+extract_harness_details() {
+  smoke_log=$1
+  details=$(awk '/^Keeping harness project / { project=$4; mount=$7 } END { if (project != "" && mount != "") print project "|" mount }' "$smoke_log")
+  [ -n "$details" ] || fail "the isolated smoke harness did not report its retained project and mount"
+  BROWSER_PROJECT=${details%%|*}
+  BROWSER_MOUNT=${details#*|}
+  safe_mount "$BROWSER_MOUNT"
+  BROWSER_COMPOSE="$BROWSER_MOUNT/compose.smoke.json"
+  [ -f "$BROWSER_COMPOSE" ] || fail "retained harness is missing $BROWSER_COMPOSE"
+  BROWSER_NETWORK="$BROWSER_PROJECT-testnet"
+}
+
+prepare_browser() {
+  dotnet restore "$BROWSER_PROJECT_FILE" --locked-mode
+  dotnet build "$BROWSER_PROJECT_FILE" -c Release --no-restore
+
+  if [ "$INSTALL_BROWSER" != true ]; then
+    return
+  fi
+
+  output_dir="$BROWSER_PROJECT_DIR/bin/Release/net10.0"
+  playwright_dll="$output_dir/Microsoft.Playwright.dll"
+  runtime_config="$output_dir/DnsmasqWebUI.BrowserTests.runtimeconfig.json"
+  deps_file="$output_dir/DnsmasqWebUI.BrowserTests.deps.json"
+  [ -f "$playwright_dll" ] || fail "Playwright assembly was not generated at $playwright_dll"
+  [ -f "$runtime_config" ] || fail "Browser test runtime configuration is missing: $runtime_config"
+  [ -f "$deps_file" ] || fail "Browser test dependency manifest is missing: $deps_file"
+  # Recent Microsoft.Playwright packages generate playwright.ps1 only. Running the assembly
+  # through dotnet exec works on Linux CI and avoids making PowerShell a release prerequisite.
+  # GitHub runners can install OS dependencies non-interactively; a developer machine without
+  # passwordless sudo still receives the user-scoped Chromium download and a clear launch error
+  # if its existing libraries are insufficient.
+  if [ "$(id -u)" -eq 0 ] || sudo -n true >/dev/null 2>&1; then
+    dotnet exec --runtimeconfig "$runtime_config" --depsfile "$deps_file" "$playwright_dll" install --with-deps chromium
+  else
+    printf '%s\n' "Passwordless sudo is unavailable; installing Chromium without system dependencies."
+    dotnet exec --runtimeconfig "$runtime_config" --depsfile "$deps_file" "$playwright_dll" install chromium
+  fi
+}
+
+configure_controls() {
+  app_id=$(docker compose -p "$BROWSER_PROJECT" -f "$BROWSER_COMPOSE" ps -q app)
+  [ -n "$app_id" ] || fail "could not resolve the isolated app container"
+  DNS_ADDRESS=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$app_id")
+  [ -n "$DNS_ADDRESS" ] || fail "could not resolve the isolated dnsmasq container address"
+
+  COMPOSE_COMMAND="docker compose -p $(shell_quote "$BROWSER_PROJECT") -f $(shell_quote "$BROWSER_COMPOSE")"
+  DNS_VERIFY_COMMAND="$(shell_quote "$BROWSER_DNS_QUERY") --project $(shell_quote "$BROWSER_PROJECT") --compose $(shell_quote "$BROWSER_COMPOSE") --server $(shell_quote "$DNS_ADDRESS") --expect {name} {address}"
+  DNS_ABSENT_COMMAND="$(shell_quote "$BROWSER_DNS_QUERY") --project $(shell_quote "$BROWSER_PROJECT") --compose $(shell_quote "$BROWSER_COMPOSE") --server $(shell_quote "$DNS_ADDRESS") --absent {name}"
+  CONFIG_APPLY_COMMAND="$COMPOSE_COMMAND exec -T app sh -c 'pgrep -x dnsmasq >/dev/null && dnsmasq --test --conf-file=/data/dnsmasq-test.conf >/dev/null'"
+  EXTERNAL_EDIT_COMMAND="$COMPOSE_COMMAND exec -T app sh -c 'printf \"%s\\n\" \"192.0.2.250 browser-external-conflict.test\" >> /data/zz-dnsmasq-webui.hosts'"
+  LOG_COMMAND="$COMPOSE_COMMAND logs --no-color"
+  APPLY_FAILURE_COMMAND="$(shell_quote "$BROWSER_APPLY_FAILURE") --project $(shell_quote "$BROWSER_PROJECT") --compose $(shell_quote "$BROWSER_COMPOSE")"
+}
+
+run_suite() {
+  mode=$1
+  target_url=$2
+  expected_path_base=$3
+  http_username=$4
+  http_password=$5
+  fault_command=$6
+  mode_artifacts="$ARTIFACT_ROOT/$mode"
+  mkdir -p "$mode_artifacts"
+
+  if [ "$mode" = direct ]; then
+    # Retry is deliberately injected through the authenticated proxy, and path-base assertions
+    # belong to that public /dns route. The direct run covers every workflow that has no proxy
+    # prerequisite without relying on runtime dynamic skips.
+    DNSMASQ_WEBUI_BROWSER_ENABLED=true \
+    DNSMASQ_WEBUI_BROWSER_ISOLATED_TARGET=true \
+    DNSMASQ_WEBUI_BROWSER_URL="$target_url" \
+    DNSMASQ_WEBUI_BROWSER_ARTIFACTS="$mode_artifacts/browser" \
+    DNSMASQ_WEBUI_BROWSER_DNS_COMMAND="$DNS_VERIFY_COMMAND" \
+    DNSMASQ_WEBUI_BROWSER_DNS_ABSENT_COMMAND="$DNS_ABSENT_COMMAND" \
+    DNSMASQ_WEBUI_BROWSER_CONFIG_APPLY_COMMAND="$CONFIG_APPLY_COMMAND" \
+    DNSMASQ_WEBUI_BROWSER_EXTERNAL_EDIT_COMMAND="$EXTERNAL_EDIT_COMMAND" \
+    DNSMASQ_WEBUI_BROWSER_APPLY_FAILURE_COMMAND="$APPLY_FAILURE_COMMAND" \
+    DNSMASQ_WEBUI_BROWSER_LOG_COMMAND="$LOG_COMMAND" \
+    dotnet test "$BROWSER_PROJECT_FILE" -c Release --no-build --no-restore \
+      --filter 'FullyQualifiedName!~Loading_failure_exposes_retry_and_recovery&FullyQualifiedName!~Advanced_record_selector_and_proxy_path_base_use_accessible_routes' \
+      --logger "trx;LogFileName=browser-$mode.trx" --results-directory "$mode_artifacts"
+    return
+  fi
+
+  DNSMASQ_WEBUI_BROWSER_ENABLED=true \
+  DNSMASQ_WEBUI_BROWSER_ISOLATED_TARGET=true \
+  DNSMASQ_WEBUI_BROWSER_URL="$target_url" \
+  DNSMASQ_WEBUI_BROWSER_ARTIFACTS="$mode_artifacts/browser" \
+  DNSMASQ_WEBUI_BROWSER_DNS_COMMAND="$DNS_VERIFY_COMMAND" \
+  DNSMASQ_WEBUI_BROWSER_DNS_ABSENT_COMMAND="$DNS_ABSENT_COMMAND" \
+  DNSMASQ_WEBUI_BROWSER_CONFIG_APPLY_COMMAND="$CONFIG_APPLY_COMMAND" \
+  DNSMASQ_WEBUI_BROWSER_EXTERNAL_EDIT_COMMAND="$EXTERNAL_EDIT_COMMAND" \
+  DNSMASQ_WEBUI_BROWSER_APPLY_FAILURE_COMMAND="$APPLY_FAILURE_COMMAND" \
+  DNSMASQ_WEBUI_BROWSER_LOG_COMMAND="$LOG_COMMAND" \
+  DNSMASQ_WEBUI_BROWSER_FAULT_COMMAND="$fault_command" \
+  DNSMASQ_WEBUI_BROWSER_EXPECTED_PATH_BASE="$expected_path_base" \
+  DNSMASQ_WEBUI_BROWSER_HTTP_USERNAME="$http_username" \
+  DNSMASQ_WEBUI_BROWSER_HTTP_PASSWORD="$http_password" \
+  dotnet test "$BROWSER_PROJECT_FILE" -c Release --no-build --no-restore \
+    --logger "trx;LogFileName=browser-$mode.trx" --results-directory "$mode_artifacts"
+}
+
+start_proxy() {
+  PROXY_PROJECT="$BROWSER_PROJECT-browser-proxy"
+  DNSMASQ_WEBUI_BROWSER_NETWORK="$BROWSER_NETWORK" \
+    docker compose -p "$PROXY_PROJECT" -f "$PROXY_COMPOSE" up -d --build > "$ARTIFACT_ROOT/proxy-up.log" 2>&1 || \
+    fail "could not start the authenticated proxy fixture (see $ARTIFACT_ROOT/proxy-up.log)"
+  proxy_port=$(DNSMASQ_WEBUI_BROWSER_NETWORK="$BROWSER_NETWORK" \
+    docker compose -p "$PROXY_PROJECT" -f "$PROXY_COMPOSE" port browser-proxy 8080)
+  [ -n "$proxy_port" ] || fail "could not discover the proxy fixture port"
+  PROXY_URL="http://$proxy_port/dns"
+  wait_for_proxy "$PROXY_URL" || fail "authenticated proxy did not become ready at $PROXY_URL"
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --keep)
+      KEEP=true
+      shift
+      ;;
+    --skip-browser-install)
+      INSTALL_BROWSER=false
+      shift
+      ;;
+    --dnsmasq-version)
+      shift
+      [ $# -gt 0 ] || fail "--dnsmasq-version requires a value"
+      DNSMASQ_VERSION=$1
+      shift
+      ;;
+    --dnsmasq-features)
+      shift
+      [ $# -gt 0 ] || fail "--dnsmasq-features requires a value"
+      DNSMASQ_FEATURES=$1
+      shift
+      ;;
+    --app-umask)
+      shift
+      [ $# -gt 0 ] || fail "--app-umask requires a value"
+      APP_UMASK=$1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      fail "unknown option: $1"
+      ;;
+  esac
+done
+
+[ -z "${TESTDATA_MOUNT:-}" ] || fail "TESTDATA_MOUNT is forbidden; browser tests create their own temporary mount"
+require_command docker
+require_command curl
+require_command dotnet
+require_command jq
+require_command awk
+require_command sed
+[ -x "$SMOKE_SCRIPT" ] || fail "missing isolated smoke harness: $SMOKE_SCRIPT"
+[ -x "$BROWSER_DNS_QUERY" ] || fail "missing isolated DNS probe: $BROWSER_DNS_QUERY"
+[ -x "$BROWSER_RETRY_FAULT" ] || fail "missing isolated Retry fault control: $BROWSER_RETRY_FAULT"
+[ -x "$BROWSER_APPLY_FAILURE" ] || fail "missing isolated apply-failure control: $BROWSER_APPLY_FAILURE"
+[ -f "$PROXY_COMPOSE" ] || fail "missing proxy fixture: $PROXY_COMPOSE"
+
+mkdir -p "$ARTIFACT_ROOT"
+trap cleanup EXIT INT TERM
+
+SMOKE_LOG="$ARTIFACT_ROOT/harness-smoke.log"
+smoke_exit=0
+DNSMASQ_WEBUI_TEST_PATH_BASE="$APP_PATH_BASE" \
+  DNSMASQ_WEBUI_TEST_ENVIRONMENT=Testing \
+  DNSMASQ_WEBUI_BROWSER_STATUS_FAULT_MARKER="$STATUS_FAULT_MARKER" \
+  "$SMOKE_SCRIPT" --keep --dnsmasq-version "$DNSMASQ_VERSION" --dnsmasq-features "$DNSMASQ_FEATURES" \
+  --app-umask "$APP_UMASK" --fresh-managed-hosts > "$SMOKE_LOG" 2>&1 || smoke_exit=$?
+cat "$SMOKE_LOG"
+extract_harness_details "$SMOKE_LOG"
+[ "$smoke_exit" -eq 0 ] || fail "isolated smoke harness failed (see $SMOKE_LOG)"
+
+APP_PORT=$(docker compose -p "$BROWSER_PROJECT" -f "$BROWSER_COMPOSE" port app 8080)
+[ -n "$APP_PORT" ] || fail "could not discover the isolated application port"
+# The isolated app is deliberately configured with a path base so the same instance can be
+# exercised through the authenticated /dns proxy below. Reach the direct instance through that
+# base as well; loading its bare root would emit /dns asset URLs from the wrong document path.
+APP_URL="http://$APP_PORT$APP_PATH_BASE"
+
+prepare_browser
+configure_controls
+
+result=0
+run_suite direct "$APP_URL" "" "" "" "" || result=1
+start_proxy
+RETRY_FAULT_COMMAND="$(shell_quote "$BROWSER_RETRY_FAULT") --app-project $(shell_quote "$BROWSER_PROJECT") --app-compose $(shell_quote "$BROWSER_COMPOSE") --proxy-project $(shell_quote "$PROXY_PROJECT") --proxy-compose $(shell_quote "$PROXY_COMPOSE") --marker $(shell_quote "$STATUS_FAULT_MARKER")"
+run_suite proxy "$PROXY_URL" "/dns" "browser" "browser-password" "$RETRY_FAULT_COMMAND" || result=1
+
+exit "$result"

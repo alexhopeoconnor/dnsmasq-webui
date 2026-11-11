@@ -1,0 +1,235 @@
+@inject IEffectiveConfigPageEditor PageEditor
+@inject IEffectiveMultiValueProjectionService MultiValueProjection
+
+<section class="page-section">
+    <h2 class="page-section-title">DHCP ranges</h2>
+    <p class="text-muted small">Structured edit with raw fallback. Draft changes are saved with <strong>Effective configuration</strong> at the top of this page. Use that editor for uncommon <code>dhcp-range</code> syntax.</p>
+    <LocalUnsavedInputBoundary Active="@_dirty" ResetKey="@_resetKey">
+        @if (RangeStrings.Count == 0)
+        {
+            <p class="text-muted">No <code>dhcp-range</code> entries in effective config.</p>
+        }
+        else
+        {
+            <ul class="list-group mb-3">
+                @foreach (var occurrence in RangeOccurrences)
+                {
+                    var raw = occurrence.Value;
+                    var draft = DhcpRangeDraft.FromRaw(raw);
+                    <li class="list-group-item">
+                        <div class="d-flex flex-wrap justify-content-between gap-2">
+                            <code class="small flex-grow-1 text-break">@raw</code>
+                            <span class="small text-muted" title="@occurrence.DisplaySourcePath">@(occurrence.DisplaySourceLabel ?? (occurrence.IsDraftOnly ? "staged" : "source unknown"))</span>
+                            @if (occurrence.IsEditable)
+                            {
+                                <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="() => BeginEdit(occurrence)">Edit</button>
+                                <button type="button" class="btn btn-sm btn-outline-danger" @onclick="() => Remove(occurrence)">Remove</button>
+                            }
+                            else
+                            {
+                                <StatusBadge Kind="StatusBadgeKind.ReadOnly" Text="read-only" />
+                            }
+                        </div>
+                        @if (IsEditing(occurrence))
+                        {
+                            <div class="mt-3 border-top pt-3">
+                                @if (!draft.IsStructured)
+                                {
+                                    <div class="alert alert-warning small">This range uses syntax the structured form does not parse. Edit as raw text only.</div>
+                                    <label class="form-label small">Raw value</label>
+                                    <input class="form-control form-control-sm font-monospace mb-2" @bind="_raw" @bind:event="oninput" @bind:after="MarkDirty" />
+                                }
+                                else
+                                {
+                                    <label class="form-label small">Tags (comma-separated, e.g. tag:guest,set:known)</label>
+                                    <input class="form-control form-control-sm mb-2" @bind="_tags" @bind:event="oninput" @bind:after="MarkDirty" />
+                                    <label class="form-label small">Start (IPv4/IPv6 or constructor:iface)</label>
+                                    <input class="form-control form-control-sm mb-2" @bind="_start" @bind:event="oninput" @bind:after="MarkDirty" />
+                                    <label class="form-label small">Second token (end IP or mode)</label>
+                                    <input class="form-control form-control-sm mb-2" @bind="_second" @bind:event="oninput" @bind:after="MarkDirty" />
+                                    <label class="form-label small">Remaining (comma-separated: lease time, modes…)</label>
+                                    <input class="form-control form-control-sm mb-2" @bind="_remaining" @bind:event="oninput" @bind:after="MarkDirty" />
+                                }
+                                <div class="d-flex gap-2">
+                                    <button type="button" class="btn btn-sm btn-primary" @onclick="Commit">Apply</button>
+                                    <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="Cancel">Cancel</button>
+                                </div>
+                            </div>
+                        }
+                    </li>
+                }
+            </ul>
+        }
+    </LocalUnsavedInputBoundary>
+    <button type="button" class="btn btn-sm btn-outline-primary" @onclick="AddEmpty">Add range</button>
+</section>
+
+@code {
+    [Parameter, EditorRequired] public DnsmasqServiceStatus Status { get; set; } = default!;
+
+    private string? _editingOccurrenceId;
+    private string? _editingOriginalValue;
+    private string _raw = "";
+    private string _tags = "";
+    private string _start = "";
+    private string _second = "";
+    private string _remaining = "";
+    private bool _dirty;
+    private int _resetKey;
+
+    private EffectiveConfigFieldRef Field =>
+        PageEditor.Field(EffectiveConfigSections.SectionDhcp, DnsmasqConfKeys.DhcpRange);
+
+    private IReadOnlyList<string> RangeStrings => PageEditor.GetEffectiveMultiValues(Status, Field);
+
+    private IReadOnlyList<ProjectedMultiValueOccurrence> RangeOccurrences =>
+        ProjectOccurrences(Status.EffectiveConfigSources?.DhcpRanges);
+
+    private IReadOnlyList<ProjectedMultiValueOccurrence> ProjectOccurrences(IReadOnlyList<ValueWithSource>? baseline)
+    {
+        var values = PageEditor.GetEffectiveMultiValues(Status, Field);
+        var projected = MultiValueProjection.Project(values, baseline, Status.ManagedFilePath);
+        if (baseline == null)
+            return projected;
+
+        return projected.Select(item => IsAmbiguousAfterDuplicateRemoval(item, values, baseline)
+            ? item with
+            {
+                IsEditable = false,
+                DisplaySourceLabel = "ambiguous source (read-only)",
+                DisplaySourcePath = null
+            }
+            : item).ToList();
+    }
+
+    private static bool IsAmbiguousAfterDuplicateRemoval(
+        ProjectedMultiValueOccurrence item,
+        IReadOnlyList<string> currentValues,
+        IReadOnlyList<ValueWithSource> baseline)
+    {
+        var sameValue = baseline.Where(value => string.Equals(value.Value, item.Value, StringComparison.Ordinal)).ToList();
+        if (sameValue.Count < 2)
+            return false;
+        var hasReadOnly = sameValue.Any(value => value.Source?.IsReadOnly == true);
+        var hasEditable = sameValue.Any(value => value.Source?.IsReadOnly != true);
+        return hasReadOnly && hasEditable &&
+               currentValues.Count(value => string.Equals(value, item.Value, StringComparison.Ordinal)) < sameValue.Count;
+    }
+
+    private bool TryResolveEditableOccurrence(
+        ProjectedMultiValueOccurrence occurrence,
+        out List<string> values,
+        out int effectiveIndex)
+    {
+        values = PageEditor.GetEffectiveMultiValues(Status, Field).ToList();
+        effectiveIndex = -1;
+        if (!occurrence.IsEditable)
+            return false;
+
+        var current = ProjectOccurrences(Status.EffectiveConfigSources?.DhcpRanges);
+        var matched = current.FirstOrDefault(item =>
+            string.Equals(item.OccurrenceId, occurrence.OccurrenceId, StringComparison.Ordinal) &&
+            string.Equals(item.Value, occurrence.Value, StringComparison.Ordinal));
+        if (matched == null || !matched.IsEditable ||
+            matched.EffectiveIndex < 0 || matched.EffectiveIndex >= values.Count)
+            return false;
+
+        effectiveIndex = matched.EffectiveIndex;
+        return true;
+    }
+
+    private void BeginEdit(ProjectedMultiValueOccurrence occurrence)
+    {
+        if (!TryResolveEditableOccurrence(occurrence, out var values, out var index))
+            return;
+
+        var raw = values[index];
+        var draft = DhcpRangeDraft.FromRaw(raw);
+        _editingOccurrenceId = occurrence.OccurrenceId;
+        _editingOriginalValue = occurrence.Value;
+        if (!draft.IsStructured)
+        {
+            _raw = raw;
+            _tags = _start = _second = _remaining = "";
+        }
+        else
+        {
+            _raw = "";
+            _tags = string.Join(',', draft.Tags);
+            _start = draft.StartToken;
+            _second = draft.SecondToken;
+            _remaining = string.Join(',', draft.RemainingTokens);
+        }
+    }
+
+    private bool IsEditing(ProjectedMultiValueOccurrence occurrence) =>
+        string.Equals(_editingOccurrenceId, occurrence.OccurrenceId, StringComparison.Ordinal) &&
+        string.Equals(_editingOriginalValue, occurrence.Value, StringComparison.Ordinal);
+
+    private void MarkDirty() => _dirty = true;
+
+    private void Cancel()
+    {
+        _editingOccurrenceId = null;
+        _editingOriginalValue = null;
+        _dirty = false;
+        _resetKey++;
+    }
+
+    private void Commit()
+    {
+        if (_editingOccurrenceId == null || _editingOriginalValue == null)
+            return;
+
+        var occurrence = RangeOccurrences.FirstOrDefault(item =>
+            string.Equals(item.OccurrenceId, _editingOccurrenceId, StringComparison.Ordinal) &&
+            string.Equals(item.Value, _editingOriginalValue, StringComparison.Ordinal));
+        if (occurrence == null || !TryResolveEditableOccurrence(occurrence, out var values, out var index))
+        {
+            Cancel();
+            return;
+        }
+
+        var original = DhcpRangeDraft.FromRaw(values[index]);
+        var value = !original.IsStructured ? _raw.Trim() : BuildFromFields();
+        if (string.IsNullOrWhiteSpace(value))
+            return;
+
+        values[index] = value;
+        PageEditor.ReplaceMultiValues(Status, Field, values);
+        PageEditor.RefreshCrossOptionIssues(Status);
+        Cancel();
+    }
+
+    private string BuildFromFields()
+    {
+        var tags = string.IsNullOrWhiteSpace(_tags)
+            ? Array.Empty<string>()
+            : _tags.Split(',').Select(tag => tag.Trim()).Where(tag => tag.Length > 0).ToArray();
+        var parts = new List<string>();
+        parts.AddRange(tags);
+        parts.Add(_start.Trim());
+        parts.Add(_second.Trim());
+        if (!string.IsNullOrWhiteSpace(_remaining))
+            parts.AddRange(_remaining.Split(',').Select(value => value.Trim()).Where(value => value.Length > 0));
+        return string.Join(',', parts);
+    }
+
+    private void Remove(ProjectedMultiValueOccurrence occurrence)
+    {
+        if (!TryResolveEditableOccurrence(occurrence, out var values, out var index))
+            return;
+
+        values.RemoveAt(index);
+        PageEditor.ReplaceMultiValues(Status, Field, values);
+        if (IsEditing(occurrence))
+            Cancel();
+        PageEditor.RefreshCrossOptionIssues(Status);
+    }
+
+    private void AddEmpty()
+    {
+        PageEditor.AppendMultiValue(Status, Field, "192.168.1.50,192.168.1.150,12h");
+        PageEditor.Activate(Field);
+    }
+}

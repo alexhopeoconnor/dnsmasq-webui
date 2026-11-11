@@ -42,6 +42,15 @@ public record EffectiveConfigSaveResult(
     /// </summary>
     public bool RolledBack { get; init; }
 
+    /// <summary>True when recovery restored the files observed before this save.</summary>
+    public bool PreviousFilesRestored => RolledBack;
+
+    /// <summary>True when recovery also successfully reapplied the known-good daemon state.</summary>
+    public bool PreviousDaemonStateRecovered { get; init; }
+
+    /// <summary>True when automatic recovery could not establish a known-good on-disk and daemon state.</summary>
+    public bool ManualRecoveryRequired { get; init; }
+
     /// <summary>True when at least one backup was created (for restore UI).</summary>
     public bool BackupCreated => Backups.Count > 0;
     /// <summary>Machine-readable error codes for <see cref="ErrorCode"/>.</summary>

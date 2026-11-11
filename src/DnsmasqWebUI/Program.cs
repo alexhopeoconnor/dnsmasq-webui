@@ -10,6 +10,17 @@ using DnsmasqWebUI.Infrastructure.Helpers.Http;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Options;
 
+// Installer preflight must never create the host or touch dnsmasq configuration.
+if (args.Length == 1 && args[0] == "--version")
+{
+    var assembly = typeof(Program).Assembly;
+    var version = assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+        .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion
+        ?? assembly.GetName().Version?.ToString() ?? "unknown";
+    Console.WriteLine($"dnsmasq-webui {version}");
+    return;
+}
+
 // When not in Development, use the app's directory (not CWD) so static assets work when run via symlink or from any CWD.
 var isDevelopment = string.Equals(Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"), "Development", StringComparison.OrdinalIgnoreCase);
 var builder = isDevelopment
@@ -24,7 +35,8 @@ builder.Configuration.AddJsonFile(overridesPath, optional: true, reloadOnChange:
 
 // ---- Application options (title, etc.) ----
 builder.Services.AddOptions<ApplicationOptions>()
-    .Bind(builder.Configuration.GetSection(ApplicationOptions.SectionName));
+    .Bind(builder.Configuration.GetSection(ApplicationOptions.SectionName))
+    .ValidateOnStart();
 builder.Services.AddOptions<AppLogsOptions>()
     .Bind(builder.Configuration.GetSection(AppLogsOptions.SectionName));
 builder.Services.AddOptions<RuntimeOverridesOptions>()
@@ -59,6 +71,7 @@ var app = builder.Build();
 // ---- Fail fast: validate Dnsmasq options and exit with clear message if invalid ----
 try
 {
+    _ = app.Services.GetRequiredService<IOptions<ApplicationOptions>>().Value;
     _ = app.Services.GetRequiredService<IOptions<DnsmasqOptions>>().Value;
 }
 catch (OptionsValidationException ex)
@@ -72,6 +85,7 @@ if (!app.Environment.IsDevelopment())
     app.UseExceptionHandler("/Error", createScopeForErrors: true);
 
 app.UseForwardedHeadersFromConfiguration(builder.Configuration);
+app.UseConfiguredPathBase(builder.Configuration);
 app.UseHttpsFromConfiguration(builder.Configuration);
 app.UseCorsFromConfiguration(builder.Configuration);
 app.UseAntiforgery();

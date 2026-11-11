@@ -1,6 +1,5 @@
 @page "/dhcp"
 @page "/leases"
-@rendermode InteractiveServer
 @namespace DnsmasqWebUI.Components.Pages
 @using DnsmasqWebUI.Models.Dhcp
 @using DnsmasqWebUI.Models.Dhcp.Ui
@@ -17,6 +16,7 @@
 @inject IEffectiveConfigEditSession Session
 @inject IStructuredOptionValueHandlerRegistry HandlerRegistry
 @inject IDhcpPageProjectionService DhcpProjection
+@inject DnsmasqWebUI.Infrastructure.Services.UI.UnsavedWork.Abstractions.IUnsavedWorkRegistry UnsavedWork
 @inject IJSRuntime JSRuntime
 @inject IOptions<ApplicationOptions> AppOptions
 @inject INotificationService NotificationService
@@ -29,16 +29,31 @@
 <div class="dhcp-page">
 <h1 class="page-title">DHCP Configuration</h1>
 
-@if (_status == null)
+@if (_status == null && _loading)
 {
     <p class="d-flex align-items-center gap-2">
         <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
         Loading...
     </p>
 }
-else
+else if (_status == null && _loadError != null)
+{
+    <div class="alert alert-danger" role="alert">
+        @_loadError
+        <button type="button" class="btn btn-sm btn-outline-danger ms-2" @onclick="RetryLoadAsync" disabled="@_loading">Retry</button>
+    </div>
+}
+else if (_status != null)
 {
     var pageState = DhcpPageState.FromStatus(_status);
+
+    @if (_loadError != null)
+    {
+        <div class="alert alert-warning" role="status">
+            @_loadError
+            <button type="button" class="btn btn-sm btn-outline-warning ms-2" @onclick="RetryLoadAsync" disabled="@_loading">Retry</button>
+        </div>
+    }
 
     @if (!pageState.DhcpAvailable)
     {
@@ -389,105 +404,8 @@ else
             </div>
         </section>
 
-        <section class="page-section">
-            <h2 class="page-section-title">DHCP ranges</h2>
-            <p class="text-muted small">Structured edit with raw fallback. Draft changes are saved with <strong>Effective configuration</strong> at the top of this page. Use that editor for uncommon <code>dhcp-range</code> syntax.</p>
-            @if (RangeStrings.Count == 0)
-            {
-                <p class="text-muted">No <code>dhcp-range</code> entries in effective config.</p>
-            }
-            else
-            {
-                <ul class="list-group mb-3">
-                    @for (var i = 0; i < RangeStrings.Count; i++)
-                    {
-                        var idx = i;
-                        var raw = RangeStrings[idx];
-                        var draft = DhcpRangeDraft.FromRaw(raw);
-                        <li class="list-group-item">
-                            <div class="d-flex flex-wrap justify-content-between gap-2">
-                                <code class="small flex-grow-1 text-break">@raw</code>
-                                <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="() => BeginEditRange(idx)">Edit</button>
-                                <button type="button" class="btn btn-sm btn-outline-danger" @onclick="() => RemoveRangeAt(idx)">Remove</button>
-                            </div>
-                            @if (_editingRangeIndex == idx)
-                            {
-                                <div class="mt-3 border-top pt-3">
-                                    @if (!draft.IsStructured)
-                                    {
-                                        <div class="alert alert-warning small">This range uses syntax the structured form does not parse. Edit as raw text only.</div>
-                                        <label class="form-label small">Raw value</label>
-                                        <input class="form-control form-control-sm font-monospace mb-2" @bind="_rangeEditRaw" @bind:event="oninput" />
-                                    }
-                                    else
-                                    {
-                                        <label class="form-label small">Tags (comma-separated, e.g. tag:guest,set:known)</label>
-                                        <input class="form-control form-control-sm mb-2" @bind="_rangeEditTags" @bind:event="oninput" />
-                                        <label class="form-label small">Start (IPv4/IPv6 or constructor:iface)</label>
-                                        <input class="form-control form-control-sm mb-2" @bind="_rangeEditStart" @bind:event="oninput" />
-                                        <label class="form-label small">Second token (end IP or mode)</label>
-                                        <input class="form-control form-control-sm mb-2" @bind="_rangeEditSecond" @bind:event="oninput" />
-                                        <label class="form-label small">Remaining (comma-separated: lease time, modes…)</label>
-                                        <input class="form-control form-control-sm mb-2" @bind="_rangeEditRemaining" @bind:event="oninput" />
-                                    }
-                                    <div class="d-flex gap-2">
-                                        <button type="button" class="btn btn-sm btn-primary" @onclick="CommitRangeEdit">Apply</button>
-                                        <button type="button" class="btn btn-sm btn-outline-secondary" @onclick="CancelRangeEdit">Cancel</button>
-                                    </div>
-                                </div>
-                            }
-                        </li>
-                    }
-                </ul>
-            }
-            <button type="button" class="btn btn-sm btn-outline-primary" @onclick="AddEmptyRange">Add range</button>
-        </section>
-
-        <section class="page-section">
-            <h2 class="page-section-title">DHCP options</h2>
-            <p class="text-muted small">Quick presets append to the draft. Full option lists and validation live under <strong>Effective configuration</strong>.</p>
-            <div class="btn-group btn-group-sm mb-3" role="group">
-                <button type="button" class="btn @(_optionUseForce ? "btn-outline-primary" : "btn-primary")" @onclick="() => SetOptionForce(false)">dhcp-option</button>
-                <button type="button" class="btn @(_optionUseForce ? "btn-primary" : "btn-outline-primary")" @onclick="() => SetOptionForce(true)">dhcp-option-force</button>
-            </div>
-            <div class="row g-2 align-items-end mb-3">
-                <div class="col-md-3">
-                    <label class="form-label small mb-0">Preset</label>
-                    <select class="form-select form-select-sm" @bind="_optionPresetKey">
-                        @foreach (var p in DhcpOptionPresets.All)
-                        {
-                            <option value="@p.Key">@p.Label</option>
-                        }
-                    </select>
-                </div>
-                <div class="col-md-4">
-                    <label class="form-label small mb-0">Prefix (optional, e.g. tag:guest)</label>
-                    <input class="form-control form-control-sm" placeholder="tag:guest" @bind="_optionPrefix" @bind:event="oninput" />
-                </div>
-                <div class="col-md-3">
-                    <label class="form-label small mb-0">Values (comma-separated)</label>
-                    <input class="form-control form-control-sm" placeholder="192.168.1.1" @bind="_optionValues" @bind:event="oninput" />
-                </div>
-                <div class="col-md-2">
-                    <button type="button" class="btn btn-sm btn-primary w-100" @onclick="AppendOptionFromPreset">Add</button>
-                </div>
-            </div>
-            <label class="form-label small">Custom raw line (advanced)</label>
-            <div class="input-group input-group-sm mb-3">
-                <input class="form-control font-monospace" placeholder="option:router,192.168.1.1" @bind="_optionCustomRaw" @bind:event="oninput" />
-                <button type="button" class="btn btn-outline-primary" @onclick="AppendCustomOption">Append</button>
-            </div>
-            <ul class="list-group">
-                @foreach (var (line, i) in CurrentOptionLines.Select((l, i) => (l, i)))
-                {
-                    var idx = i;
-                    <li class="list-group-item d-flex justify-content-between align-items-start gap-2">
-                        <code class="small text-break">@line</code>
-                        <button type="button" class="btn btn-sm btn-outline-danger flex-shrink-0" @onclick="() => RemoveOptionAt(idx)">Remove</button>
-                    </li>
-                }
-            </ul>
-        </section>
+        <DhcpRangeEditor Status="_status" />
+        <DhcpOptionsEditor Status="_status" />
 
         <section class="page-section">
             <h2 class="page-section-title">Classification &amp; policy</h2>
@@ -574,17 +492,17 @@ else
                             {
                                 <label class="form-label small">Append dhcp-boot value</label>
                                 <div class="input-group input-group-sm mb-2">
-                                    <input class="form-control font-monospace" @bind="_tftpBootAppend" @bind:event="oninput" />
+                                    <input class="form-control font-monospace" @bind="_tftpBootAppend" @bind:event="oninput" @bind:after="UpdateTftpEditorDirtyFromInputs" />
                                     <button type="button" class="btn btn-outline-primary" @onclick="AppendDhcpBoot">Add</button>
                                 </div>
                                 <label class="form-label small">Append pxe-service value</label>
                                 <div class="input-group input-group-sm mb-2">
-                                    <input class="form-control font-monospace" @bind="_pxeServiceAppend" @bind:event="oninput" />
+                                    <input class="form-control font-monospace" @bind="_pxeServiceAppend" @bind:event="oninput" @bind:after="UpdateTftpEditorDirtyFromInputs" />
                                     <button type="button" class="btn btn-outline-primary" @onclick="AppendPxeService">Add</button>
                                 </div>
                                 <label class="form-label small">Append dhcp-option-pxe value</label>
                                 <div class="input-group input-group-sm">
-                                    <input class="form-control font-monospace" @bind="_dhcpOptionPxeAppend" @bind:event="oninput" />
+                                    <input class="form-control font-monospace" @bind="_dhcpOptionPxeAppend" @bind:event="oninput" @bind:after="UpdateTftpEditorDirtyFromInputs" />
                                     <button type="button" class="btn btn-outline-primary" @onclick="AppendDhcpOptionPxe">Add</button>
                                 </div>
                             }
@@ -621,6 +539,13 @@ else
                 else if (!_status.LeasesPathExists)
                 {
                     <p class="text-warning">Leases file not found: @_status.LeasesPath</p>
+                }
+                @if (_leasesError != null)
+                {
+                    <div class="alert alert-warning py-2" role="status">
+                        @_leasesError
+                        <button type="button" class="btn btn-sm btn-outline-warning ms-2" @onclick="() => LoadLeases(showLoading: true, forceRefresh: true)" disabled="@_leasesLoading">Retry</button>
+                    </div>
                 }
                 else if (_leases == null)
                 {
@@ -746,23 +671,18 @@ else
     private int _leasesRefreshIntervalSeconds = 5;
     private string? _error;
     private string? _message;
+    private string? _loadError;
+    private string? _leasesError;
+    private bool _loading = true;
+    private readonly CancellationTokenSource _disposeCts = new();
+    private CancellationTokenSource? _activeLoadCts;
+    private bool _disposed;
     private bool _saving;
     private IStructuredOptionValueHandler<DhcpHostEntry> _dhcpHostHandler = null!;
     private GroupedSelectDropdown<string>? _hostFileFilterDropdown;
     private IJSObjectReference? _tableScrollCueModule;
-
-    private int? _editingRangeIndex;
-    private string _rangeEditRaw = "";
-    private string _rangeEditTags = "";
-    private string _rangeEditStart = "";
-    private string _rangeEditSecond = "";
-    private string _rangeEditRemaining = "";
-
-    private bool _optionUseForce;
-    private string _optionPresetKey = "router";
-    private string _optionPrefix = "";
-    private string _optionValues = "192.168.1.1";
-    private string _optionCustomRaw = "";
+    private DnsmasqWebUI.Infrastructure.Services.UI.UnsavedWork.Abstractions.ILocalUnsavedWorkRegistration? _localUnsavedWork;
+    private bool _tftpEditorDirty;
 
     private string _tftpBootAppend = "";
     private string _pxeServiceAppend = "";
@@ -774,22 +694,11 @@ else
     private string _visibleHostGroupsPathFilter = "\0";
 
     private EffectiveConfigFieldRef DhcpHostField => PageEditor.Field(EffectiveConfigSections.SectionDhcp, DnsmasqConfKeys.DhcpHost);
-    private EffectiveConfigFieldRef DhcpRangeField => PageEditor.Field(EffectiveConfigSections.SectionDhcp, DnsmasqConfKeys.DhcpRange);
-    private EffectiveConfigFieldRef DhcpOptionField => PageEditor.Field(EffectiveConfigSections.SectionDhcp, DnsmasqConfKeys.DhcpOption);
-    private EffectiveConfigFieldRef DhcpOptionForceField => PageEditor.Field(EffectiveConfigSections.SectionDhcp, DnsmasqConfKeys.DhcpOptionForce);
     private EffectiveConfigFieldRef EnableTftpField => PageEditor.Field(EffectiveConfigSections.SectionTftpPxe, DnsmasqConfKeys.EnableTftp);
     private EffectiveConfigFieldRef TftpRootField => PageEditor.Field(EffectiveConfigSections.SectionTftpPxe, DnsmasqConfKeys.TftpRoot);
     private EffectiveConfigFieldRef DhcpBootField => PageEditor.Field(EffectiveConfigSections.SectionTftpPxe, DnsmasqConfKeys.DhcpBoot);
     private EffectiveConfigFieldRef PxeServiceField => PageEditor.Field(EffectiveConfigSections.SectionTftpPxe, DnsmasqConfKeys.PxeService);
     private EffectiveConfigFieldRef DhcpOptionPxeField => PageEditor.Field(EffectiveConfigSections.SectionTftpPxe, DnsmasqConfKeys.DhcpOptionPxe);
-
-    private IReadOnlyList<string> RangeStrings =>
-        _status == null ? Array.Empty<string>() : PageEditor.GetEffectiveMultiValues(_status, DhcpRangeField);
-
-    private IReadOnlyList<string> CurrentOptionLines =>
-        _status == null
-            ? Array.Empty<string>()
-            : PageEditor.GetEffectiveMultiValues(_status, _optionUseForce ? DhcpOptionForceField : DhcpOptionField);
 
     private IGroupedSelectBuilder<string> DhcpHostFilterBuilder =>
         new DhcpHostFileFilterBuilder(_unifiedHostRows, _status?.ManagedFilePath);
@@ -873,8 +782,20 @@ else
     protected override void OnInitialized()
     {
         _dhcpHostHandler = HandlerRegistry.GetRequired<DhcpHostEntry>(DnsmasqConfKeys.DhcpHost);
+        _localUnsavedWork = UnsavedWork.RegisterLocalEditor();
         SettingsModalService.SettingsChanged += OnSettingsChanged;
         Session.Changed += OnSessionChanged;
+    }
+
+    private void UpdateLocalUnsavedWork() =>
+        _localUnsavedWork?.SetDirty(_tftpEditorDirty);
+
+    private void UpdateTftpEditorDirtyFromInputs()
+    {
+        _tftpEditorDirty = !string.IsNullOrWhiteSpace(_tftpBootAppend)
+            || !string.IsNullOrWhiteSpace(_pxeServiceAppend)
+            || !string.IsNullOrWhiteSpace(_dhcpOptionPxeAppend);
+        UpdateLocalUnsavedWork();
     }
 
     private void OnSessionChanged()
@@ -898,14 +819,15 @@ else
     {
         if (firstRender)
         {
-            await Load();
+            // Start the initial read off the renderer callback. The load path posts its final
+            // state update through InvokeAsync after I/O completes.
+            _ = LoadAsync();
             _tableScrollCueModule = await JSRuntime.InvokeAsyncSafe<IJSObjectReference>(
                 "import",
                 default,
-                "/js/modules/table-scroll-cue.js");
+                "./js/modules/table-scroll-cue.js");
             if (_tableScrollCueModule != null)
                 await _tableScrollCueModule.InvokeVoidAsyncSafe("initTableScrollCue");
-            StateHasChanged();
         }
         else if (_tableScrollCueModule != null)
         {
@@ -931,34 +853,69 @@ else
 
     private async Task RefreshStatusAsync()
     {
-        try
-        {
-            _status = await StatusClient.GetStatusAsync();
-            RefreshStaticHostsFromSession();
-            await InvokeAsync(StateHasChanged);
-        }
-        catch { /* ignore */ }
+        await LoadAsync();
     }
 
-    private async Task Load()
+    private Task RetryLoadAsync() => LoadAsync();
+
+    private async Task LoadAsync()
     {
-        _error = null;
-        _message = null;
+        if (_disposed)
+            return;
+
+        var request = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        var previous = Interlocked.Exchange(ref _activeLoadCts, request);
+        previous?.Cancel();
+        var hadStatus = _status != null;
+
+        _loading = true;
+        _loadError = null;
         try
         {
             await ClientSettingsService.LoadSettingsAsync();
+            request.Token.ThrowIfCancellationRequested();
             _leasesRefreshIntervalSeconds = ClientSettingsFields.LeasesPollingInterval.Value;
-            _status = await StatusClient.GetStatusAsync();
+            var nextStatus = await StatusClient.GetStatusAsync(request.Token);
+            if (!IsCurrentLoad(request))
+                return;
+
+            _status = nextStatus;
             RefreshStaticHostsFromSession();
-            await LoadLeases(showLoading: true);
+            await LoadLeases(showLoading: true, ct: request.Token);
+            if (!IsCurrentLoad(request))
+                return;
             if (_status != null && _status.LeasesPathConfigured && _leasesRefreshTimer == null)
                 StartLeasesRefreshTimer();
         }
+        catch (OperationCanceledException) when (request.IsCancellationRequested)
+        {
+            // A retry or disposal owns the newer state; do not overwrite it with an error.
+        }
         catch (Exception ex)
         {
-            _error = ex.Message;
+            if (IsCurrentLoad(request))
+            {
+                _loadError = hadStatus
+                    ? $"Could not refresh DHCP configuration. Showing previously loaded data. Try again. {ex.Message}"
+                    : $"Could not load DHCP configuration. Try again. {ex.Message}";
+            }
+        }
+        finally
+        {
+            var isCurrent = ReferenceEquals(_activeLoadCts, request);
+            if (isCurrent)
+            {
+                _activeLoadCts = null;
+                _loading = false;
+                if (!_disposed)
+                    await InvokeAsync(StateHasChanged);
+            }
+            request.Dispose();
         }
     }
+
+    private bool IsCurrentLoad(CancellationTokenSource request) =>
+        !_disposed && !request.IsCancellationRequested && ReferenceEquals(_activeLoadCts, request);
 
     private int ManagedSelectionInGroup(DhcpHostPageGroup group)
     {
@@ -1163,141 +1120,6 @@ else
         StateHasChanged();
     }
 
-    private void BeginEditRange(int index)
-    {
-        var list = RangeStrings.ToList();
-        if (index < 0 || index >= list.Count) return;
-        var raw = list[index];
-        var draft = DhcpRangeDraft.FromRaw(raw);
-        _editingRangeIndex = index;
-        if (!draft.IsStructured)
-        {
-            _rangeEditRaw = raw;
-            _rangeEditTags = "";
-            _rangeEditStart = "";
-            _rangeEditSecond = "";
-            _rangeEditRemaining = "";
-        }
-        else
-        {
-            _rangeEditRaw = "";
-            _rangeEditTags = string.Join(',', draft.Tags);
-            _rangeEditStart = draft.StartToken;
-            _rangeEditSecond = draft.SecondToken;
-            _rangeEditRemaining = string.Join(',', draft.RemainingTokens);
-        }
-    }
-
-    private void CancelRangeEdit() => _editingRangeIndex = null;
-
-    private void CommitRangeEdit()
-    {
-        if (_status == null || _editingRangeIndex is not { } idx) return;
-        var list = RangeStrings.ToList();
-        if (idx < 0 || idx >= list.Count) return;
-
-        var original = DhcpRangeDraft.FromRaw(list[idx]);
-        var newValue = !original.IsStructured ? _rangeEditRaw.Trim() : BuildRangeFromFields();
-
-        if (string.IsNullOrWhiteSpace(newValue))
-            return;
-
-        list[idx] = newValue;
-        PageEditor.ReplaceMultiValues(_status, DhcpRangeField, list);
-        _editingRangeIndex = null;
-        PageEditor.RefreshCrossOptionIssues(_status);
-        StateHasChanged();
-    }
-
-    private string BuildRangeFromFields()
-    {
-        var tags = string.IsNullOrWhiteSpace(_rangeEditTags)
-            ? Array.Empty<string>()
-            : _rangeEditTags.Split(',').Select(t => t.Trim()).Where(t => t.Length > 0).ToArray();
-        var parts = new List<string>();
-        parts.AddRange(tags);
-        parts.Add(_rangeEditStart.Trim());
-        parts.Add(_rangeEditSecond.Trim());
-        if (!string.IsNullOrWhiteSpace(_rangeEditRemaining))
-            parts.AddRange(_rangeEditRemaining.Split(',').Select(t => t.Trim()).Where(t => t.Length > 0));
-        return string.Join(',', parts);
-    }
-
-    private void RemoveRangeAt(int index)
-    {
-        if (_status == null) return;
-        var list = RangeStrings.ToList();
-        if (index < 0 || index >= list.Count) return;
-        list.RemoveAt(index);
-        PageEditor.ReplaceMultiValues(_status, DhcpRangeField, list);
-        if (_editingRangeIndex is { } editIdx)
-        {
-            if (editIdx == index)
-                _editingRangeIndex = null;
-            else if (editIdx > index)
-                _editingRangeIndex = editIdx - 1;
-        }
-        PageEditor.RefreshCrossOptionIssues(_status);
-        StateHasChanged();
-    }
-
-    private void AddEmptyRange()
-    {
-        if (_status == null) return;
-        PageEditor.AppendMultiValue(_status, DhcpRangeField, "192.168.1.50,192.168.1.150,12h");
-        PageEditor.Activate(DhcpRangeField);
-        StateHasChanged();
-    }
-
-    private void SetOptionForce(bool force)
-    {
-        _optionUseForce = force;
-        StateHasChanged();
-    }
-
-    private void AppendOptionFromPreset()
-    {
-        if (_status == null) return;
-        var preset = DhcpOptionPresets.All.FirstOrDefault(p => p.Key == _optionPresetKey) ?? DhcpOptionPresets.All[0];
-        var prefixes = string.IsNullOrWhiteSpace(_optionPrefix)
-            ? Array.Empty<string>()
-            : _optionPrefix.Split(',').Select(s => s.Trim()).Where(s => s.Length > 0).ToArray();
-        var vals = string.IsNullOrWhiteSpace(_optionValues)
-            ? preset.DefaultValues.ToList()
-            : _optionValues.Split(',').Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
-        var draft = new DhcpOptionDraft
-        {
-            PrefixTokens = prefixes,
-            Selector = preset.Selector,
-            ValueTokens = vals
-        };
-        var field = _optionUseForce ? DhcpOptionForceField : DhcpOptionField;
-        PageEditor.AppendMultiValue(_status, field, draft.ToRaw());
-        PageEditor.Activate(field);
-        StateHasChanged();
-    }
-
-    private void AppendCustomOption()
-    {
-        if (_status == null || string.IsNullOrWhiteSpace(_optionCustomRaw)) return;
-        var field = _optionUseForce ? DhcpOptionForceField : DhcpOptionField;
-        PageEditor.AppendMultiValue(_status, field, _optionCustomRaw.Trim());
-        PageEditor.Activate(field);
-        _optionCustomRaw = "";
-        StateHasChanged();
-    }
-
-    private void RemoveOptionAt(int index)
-    {
-        if (_status == null) return;
-        var field = _optionUseForce ? DhcpOptionForceField : DhcpOptionField;
-        var list = PageEditor.GetEffectiveMultiValues(_status, field).ToList();
-        if (index < 0 || index >= list.Count) return;
-        list.RemoveAt(index);
-        PageEditor.ReplaceMultiValues(_status, field, list);
-        StateHasChanged();
-    }
-
     private bool GetEnableTftp()
     {
         if (_status == null) return false;
@@ -1333,6 +1155,7 @@ else
         PageEditor.AppendMultiValue(_status, DhcpBootField, _tftpBootAppend.Trim());
         PageEditor.Activate(DhcpBootField);
         _tftpBootAppend = "";
+        UpdateTftpEditorDirtyFromInputs();
         StateHasChanged();
     }
 
@@ -1342,6 +1165,7 @@ else
         PageEditor.AppendMultiValue(_status, PxeServiceField, _pxeServiceAppend.Trim());
         PageEditor.Activate(PxeServiceField);
         _pxeServiceAppend = "";
+        UpdateTftpEditorDirtyFromInputs();
         StateHasChanged();
     }
 
@@ -1351,6 +1175,7 @@ else
         PageEditor.AppendMultiValue(_status, DhcpOptionPxeField, _dhcpOptionPxeAppend.Trim());
         PageEditor.Activate(DhcpOptionPxeField);
         _dhcpOptionPxeAppend = "";
+        UpdateTftpEditorDirtyFromInputs();
         StateHasChanged();
     }
 
@@ -1379,20 +1204,38 @@ else
 
     private async Task OnLeasesRefreshTick()
     {
-        if (_status == null || !_status.LeasesPathConfigured) return;
-        await LoadLeases(showLoading: false);
+        if (_disposed || _status == null || !_status.LeasesPathConfigured) return;
+        await LoadLeases(showLoading: false, ct: _disposeCts.Token);
+        if (_disposed)
+            return;
         RefreshStaticHostsFromSession();
         await InvokeAsync(StateHasChanged);
     }
 
-    private async Task LoadLeases(bool showLoading = true, bool forceRefresh = false)
+    private async Task LoadLeases(bool showLoading = true, bool forceRefresh = false, CancellationToken ct = default)
     {
         if (_status == null || !_status.LeasesPathConfigured) return;
         if (showLoading) _leasesLoading = true;
         try
         {
-            var resp = await LeasesClient.GetLeasesAsync(forceRefresh: forceRefresh);
-            _leases = resp.Entries;
+            var token = ct.CanBeCanceled ? ct : _disposeCts.Token;
+            var resp = await LeasesClient.GetLeasesAsync(forceRefresh: forceRefresh, ct: token);
+            if (!_disposed && !token.IsCancellationRequested)
+            {
+                _leases = resp.Entries;
+                _leasesError = null;
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || _disposeCts.IsCancellationRequested)
+        {
+            // Navigation, disposal, or a superseding page load owns the latest state.
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed)
+                _leasesError = _leases == null
+                    ? $"Could not load leases. Try again. {ex.Message}"
+                    : $"Could not refresh leases. Showing previously loaded lease data. Try again. {ex.Message}";
         }
         finally
         {
@@ -1407,7 +1250,7 @@ else
         _message = null;
         try
         {
-            var result = await ReloadClient.ReloadAsync();
+            var result = await ReloadClient.ReloadAsync(_disposeCts.Token);
             if (result.Success)
                 _message = "Dnsmasq reloaded.";
             else
@@ -1425,13 +1268,19 @@ else
 
     public async ValueTask DisposeAsync()
     {
+        _disposed = true;
+        _disposeCts.Cancel();
+        _activeLoadCts?.Cancel();
         Session.Changed -= OnSessionChanged;
         SettingsModalService.SettingsChanged -= OnSettingsChanged;
+        _localUnsavedWork?.Dispose();
+        _localUnsavedWork = null;
         _leasesRefreshTimer?.Dispose();
         _leasesRefreshTimer = null;
         var module = _tableScrollCueModule;
         _tableScrollCueModule = null;
         if (module != null)
             await module.DisposeAsyncSafe();
+        _disposeCts.Dispose();
     }
 }

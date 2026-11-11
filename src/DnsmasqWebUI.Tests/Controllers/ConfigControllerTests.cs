@@ -1,5 +1,5 @@
 using DnsmasqWebUI.Controllers;
-using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config.Abstractions;
+using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Queries.Abstractions;
 using DnsmasqWebUI.Models.Dnsmasq.EffectiveConfig;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -15,7 +15,7 @@ public sealed class ConfigControllerTests
     public void RawManagedConfigEndpoints_AreExplicitlyRetired(bool isWrite)
     {
         var controller = new ConfigController(
-            new UnusedConfigSetService(),
+            new UnusedConfigSetQueryService(),
             NullLogger<ConfigController>.Instance);
 
         var result = isWrite ? controller.PutManaged() : controller.GetManaged();
@@ -28,20 +28,12 @@ public sealed class ConfigControllerTests
         Assert.Contains("Effective Config", problem.Detail, StringComparison.Ordinal);
     }
 
-    private sealed class UnusedConfigSetService : IDnsmasqConfigSetService
+    private sealed class UnusedConfigSetQueryService : IConfigSetQueryService
     {
         public Task<DnsmasqConfigSet> GetConfigSetAsync(CancellationToken ct = default) =>
             throw new NotSupportedException("The retired endpoint must not read configuration.");
 
-        public string? GetLeasesPath() => throw new NotSupportedException();
-
-        public EffectiveDnsmasqConfig GetEffectiveConfig() => throw new NotSupportedException();
-
-        public (EffectiveDnsmasqConfig Config, EffectiveConfigSources Sources) GetEffectiveConfigWithSources() =>
-            throw new NotSupportedException();
-
-        public IReadOnlyList<string> GetAddnHostsPaths() => throw new NotSupportedException();
-
-        public (string? Start, string? End) GetDhcpRange() => throw new NotSupportedException();
+        public Task<DnsmasqConfigSet> GetAsync(CancellationToken ct = default) =>
+            throw new NotSupportedException("The retired endpoint must not read configuration.");
     }
 }

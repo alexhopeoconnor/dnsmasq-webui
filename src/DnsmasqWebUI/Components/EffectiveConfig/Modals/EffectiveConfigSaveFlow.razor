@@ -102,8 +102,12 @@
             NotificationService.ShowSuccess(message);
             _saveState = SaveUiState.Review;
             _saveResult = null;
-            await OnClose.InvokeAsync();
+            // Keep the modal in its saving state until the owning page has refreshed its
+            // disk-backed baseline. Closing first exposed stale rows as editable controls
+            // while their backing draft had already been accepted, which made a follow-up
+            // edit race the asynchronous refresh.
             await OnSaveCompleted.InvokeAsync();
+            await OnClose.InvokeAsync();
             return;
         }
 

@@ -46,9 +46,8 @@ assert_line 'ASPNETCORE_URLS=http://127.0.0.1:8080' "$env_file"
 printf '%s\n' 'ASPNETCORE_URLS=http://0.0.0.0:8181' > "$CONFIG_VARS_FILE"
 write_env_file "$env_file" "$DEFAULT_ASPNETCORE_URLS"
 assert_line 'ASPNETCORE_URLS="http://0.0.0.0:8181"' "$env_file"
-if grep -Fq '127.0.0.1:8080' "$env_file"; then
-  fail "an explicit URL override was replaced by the default"
-fi
+actual_urls=$(sed -n 's/^ASPNETCORE_URLS=//p' "$env_file" | tail -n 1)
+[ "$actual_urls" = '"http://0.0.0.0:8181"' ] || fail "explicit URL must be the final assignment"
 
 printf '%s\n' 'ASPNETCORE_URLS="http://127.0.0.1:9191"' > "$env_file"
 printf '%s\n' 'Application__ApplicationTitle=Tree DNS' > "$CONFIG_VARS_FILE"

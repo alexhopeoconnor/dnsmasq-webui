@@ -1,7 +1,12 @@
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Reload.Abstractions;
+using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Validation.Abstractions;
 using DnsmasqWebUI.Models.Config;
+using DnsmasqWebUI.Models.Contracts;
+using DnsmasqWebUI.Models.Dhcp;
+using DnsmasqWebUI.Models.Dnsmasq;
+using DnsmasqWebUI.Models.Dnsmasq.EffectiveConfig;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -33,7 +38,7 @@ public sealed class EnsureManagedConfigHostedServiceTests
     }
 
     [Fact]
-    public async Task StartAsync_when_the_overlay_is_already_in_place_does_not_reload_dnsmasq()
+    public async Task StartAsync_when_overlay_exists_but_managed_hosts_is_missing_creates_it_and_restarts()
     {
         var fixture = CreateFixture(
             mainContent: "port=53\n\nconf-file={managed}\n",
@@ -42,7 +47,9 @@ public sealed class EnsureManagedConfigHostedServiceTests
         {
             await fixture.Service.StartAsync(CancellationToken.None);
 
-            Assert.Equal(0, fixture.Reload.Calls);
+            Assert.True(File.Exists(fixture.ManagedHostsPath));
+            Assert.Equal(1, fixture.Reload.RestartCalls);
+            Assert.Equal(0, fixture.Reload.ReloadCalls);
         }
         finally
         {
@@ -66,7 +73,7 @@ public sealed class EnsureManagedConfigHostedServiceTests
             var exception = await Assert.ThrowsAsync<InvalidOperationException>(
                 () => fixture.Service.StartAsync(CancellationToken.None));
 
-            Assert.Contains("could not be restarted", exception.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("prior daemon state", exception.Message, StringComparison.OrdinalIgnoreCase);
             Assert.Equal(originalMain, await File.ReadAllTextAsync(fixture.MainConfigPath));
             Assert.False(File.Exists(fixture.ManagedConfigPath));
             Assert.False(File.Exists(fixture.ManagedHostsPath));
@@ -104,12 +111,63 @@ public sealed class EnsureManagedConfigHostedServiceTests
         }
     }
 
+    [Fact]
+    public async Task StartAsync_when_validation_fails_restores_main_and_all_created_overlay_files()
+    {
+        const string originalMain = "port=53\n";
+        var fixture = CreateFixture(
+            mainContent: originalMain,
+            validationService: new StubValidationService(success: false));
+        try
+        {
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => fixture.Service.StartAsync(CancellationToken.None));
+
+            Assert.Contains("validation", exception.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(originalMain, await File.ReadAllTextAsync(fixture.MainConfigPath));
+            Assert.False(File.Exists(fixture.ManagedConfigPath));
+            Assert.False(File.Exists(fixture.ManagedHostsPath));
+            // The candidate was never applied; this restart re-applies the recovered daemon state.
+            Assert.Equal(1, fixture.Reload.RestartCalls);
+        }
+        finally
+        {
+            fixture.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task StartAsync_when_managed_config_write_throws_restores_main_and_all_created_overlay_files()
+    {
+        const string originalMain = "port=53\n";
+        var fixture = CreateFixture(
+            mainContent: originalMain,
+            configService: new ThrowingConfigService());
+        try
+        {
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => fixture.Service.StartAsync(CancellationToken.None));
+
+            Assert.Contains("write failed", exception.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(originalMain, await File.ReadAllTextAsync(fixture.MainConfigPath));
+            Assert.False(File.Exists(fixture.ManagedConfigPath));
+            Assert.False(File.Exists(fixture.ManagedHostsPath));
+            Assert.Equal(1, fixture.Reload.RestartCalls);
+        }
+        finally
+        {
+            fixture.Dispose();
+        }
+    }
+
     private static HostedServiceFixture CreateFixture(
         string mainContent,
         string? managedContent = null,
         ReloadResult[]? reloadResults = null,
         string? restartCommand = "restart dnsmasq",
-        string? reloadCommand = null)
+        string? reloadCommand = null,
+        IConfigValidationService? validationService = null,
+        IDnsmasqConfigService? configService = null)
     {
         var directory = Path.Combine(Path.GetTempPath(), "dnsmasq-startup-overlay-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -140,7 +198,7 @@ public sealed class EnsureManagedConfigHostedServiceTests
         });
         var configCache = new ConfigSetCache(options, NullLogger<ConfigSetCache>.Instance);
         var configSetService = new DnsmasqConfigSetService(configCache);
-        var configService = new DnsmasqConfigService(
+        var configuredConfigService = configService ?? new DnsmasqConfigService(
             configSetService,
             configCache,
             NullLogger<DnsmasqConfigService>.Instance);
@@ -148,12 +206,14 @@ public sealed class EnsureManagedConfigHostedServiceTests
             !string.IsNullOrWhiteSpace(restartCommand),
             !string.IsNullOrWhiteSpace(reloadCommand),
             reloadResults ?? [new ReloadResult(true, 0, null, null)]);
-        var provider = new ServiceCollection()
+        var services = new ServiceCollection()
             .AddSingleton<IConfigSetCache>(configCache)
             .AddSingleton<IDnsmasqConfigSetService>(configSetService)
-            .AddSingleton<IDnsmasqConfigService>(configService)
-            .AddScoped<IReloadService>(_ => reload)
-            .BuildServiceProvider();
+            .AddSingleton<IDnsmasqConfigService>(configuredConfigService)
+            .AddScoped<IReloadService>(_ => reload);
+        if (validationService != null)
+            services.AddScoped<IConfigValidationService>(_ => validationService);
+        var provider = services.BuildServiceProvider();
         var service = new EnsureManagedConfigHostedService(
             provider.GetRequiredService<IServiceScopeFactory>(),
             options,
@@ -238,5 +298,23 @@ public sealed class EnsureManagedConfigHostedServiceTests
             var index = Math.Min(Calls - 1, results.Length - 1);
             return results[index];
         }
+    }
+
+    private sealed class StubValidationService(bool success) : IConfigValidationService
+    {
+        public Task<ConfigValidationResult> ValidateAsync(CancellationToken ct = default) =>
+            Task.FromResult(new ConfigValidationResult(success, true, success ? 0 : 1, null, null, "validation failed"));
+    }
+
+    private sealed class ThrowingConfigService : IDnsmasqConfigService
+    {
+        public Task ApplyEffectiveConfigChangesAsync(IReadOnlyList<PendingEffectiveConfigChange> changes, CancellationToken ct = default) => Task.CompletedTask;
+        public Task<IReadOnlyList<DhcpHostEntry>> ReadDhcpHostsAsync(CancellationToken ct = default) =>
+            Task.FromResult<IReadOnlyList<DhcpHostEntry>>(Array.Empty<DhcpHostEntry>());
+        public Task WriteDhcpHostsAsync(IReadOnlyList<DhcpHostEntry> entries, CancellationToken ct = default) => Task.CompletedTask;
+        public Task<ManagedConfigContent> ReadManagedConfigAsync(CancellationToken ct = default) =>
+            Task.FromResult(new ManagedConfigContent(Array.Empty<DnsmasqConfLine>(), ""));
+        public Task WriteManagedConfigAsync(IReadOnlyList<DnsmasqConfLine> lines, CancellationToken ct = default) =>
+            throw new IOException("write failed");
     }
 }
