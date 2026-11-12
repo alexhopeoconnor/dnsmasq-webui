@@ -69,9 +69,16 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
         if (changes.Count == 0)
             return EffectiveConfigSaveResult.NoChanges();
 
-        return _operationCoordinator == null
-            ? await SaveCoreAsync(changes, ct)
-            : await _operationCoordinator.ExecuteAsync(operationCt => SaveCoreAsync(changes, operationCt), ct);
+        try
+        {
+            return _operationCoordinator == null
+                ? await SaveCoreAsync(changes, ct)
+                : await _operationCoordinator.ExecuteAsync(operationCt => SaveCoreAsync(changes, operationCt), ct);
+        }
+        catch (DnsmasqOperationsBlockedException ex)
+        {
+            return Fail([], EffectiveConfigSaveResult.ErrorCodes.OperationBlocked, ex.Message) with { ManualRecoveryRequired = true };
+        }
     }
 
     private async Task<EffectiveConfigSaveResult> SaveCoreAsync(
@@ -295,42 +302,7 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
             };
         }
 
-        ReloadResult applyResult;
-        try
-        {
-            applyResult = await ApplyDnsmasqAsync(applyWithRestart, ct);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Dnsmasq apply command could not complete after files were written");
-            var rollback = await RestoreOriginalTargetsAsync(originalTargets);
-            _configSetCache.Invalidate();
-            _hostsCache?.Invalidate();
-            var rollbackApply = rollback.Success ? await ApplyDnsmasqForRecoveryAsync(applyWithRestart) : null;
-            var fullyRecovered = rollback.Success && rollbackApply is { Success: true };
-            return new EffectiveConfigSaveResult(
-                backups,
-                Saved: !rollback.Success,
-                Validated: true,
-                ValidationExitCode: 0,
-                ValidationStdOut: validateResult.StdOut,
-                ValidationStdErr: validateResult.StdErr,
-                Restarted: false,
-                RestartExitCode: -1,
-                RestartStdOut: null,
-                RestartStdErr: AppendRollbackStatus(ex.Message, rollback, rollbackApply, applyWithRestart),
-                ErrorCode: applyWithRestart
-                    ? EffectiveConfigSaveResult.ErrorCodes.RestartFailed
-                    : EffectiveConfigSaveResult.ErrorCodes.ReloadFailed,
-                UserMessage: rollback.Success
-                    ? "Dnsmasq apply failed. Changes were restored automatically."
-                    : $"Dnsmasq apply failed and automatic rollback also failed: {rollback.Error}")
-            {
-                RolledBack = rollback.Success,
-                PreviousDaemonStateRecovered = fullyRecovered,
-                ManualRecoveryRequired = !fullyRecovered
-            };
-        }
+        var applyResult = await ApplyDnsmasqAsync(applyWithRestart, ct);
         if (!applyResult.Success)
         {
             var operation = applyWithRestart ? "restart" : "reload";
@@ -344,7 +316,7 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
             _hostsCache?.Invalidate();
 
             ReloadResult? rollbackApply = null;
-            if (rollback.Success)
+            if (rollback.Success && applyResult.CanRetrySafely)
                 rollbackApply = await ApplyDnsmasqForRecoveryAsync(applyWithRestart);
 
             var fullyRecovered = rollback.Success && rollbackApply is { Success: true };
@@ -397,9 +369,16 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
         IReadOnlyList<DnsmasqManagedBackup> backups,
         CancellationToken ct = default)
     {
-        return _operationCoordinator == null
-            ? await RestoreCoreAsync(backups, ct)
-            : await _operationCoordinator.ExecuteAsync(operationCt => RestoreCoreAsync(backups, operationCt), ct);
+        try
+        {
+            return _operationCoordinator == null
+                ? await RestoreCoreAsync(backups, ct)
+                : await _operationCoordinator.ExecuteAsync(operationCt => RestoreCoreAsync(backups, operationCt), ct);
+        }
+        catch (DnsmasqOperationsBlockedException ex)
+        {
+            return new EffectiveConfigRestoreResult(false, false, -1, ex.Message, ex.Message) { ManualRecoveryRequired = true };
+        }
     }
 
     private async Task<EffectiveConfigRestoreResult> RestoreCoreAsync(
@@ -548,7 +527,8 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
                 applyResult.StdErr);
 
             var rollback = await RestoreOriginalTargetsAsync(currentTargets);
-            var rollbackApply = rollback.Success ? await ApplyDnsmasqForRecoveryAsync(restoreWithRestart) : null;
+            var rollbackApply = rollback.Success && applyResult.CanRetrySafely
+                ? await ApplyDnsmasqForRecoveryAsync(restoreWithRestart) : null;
             var recovered = rollback.Success && rollbackApply is { Success: true };
             return new EffectiveConfigRestoreResult(
                 false,
@@ -688,10 +668,23 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
 
     private bool ReloadCommandConfigured => _applyCommandExecutor?.ReloadCommandConfigured ?? _reloadService.ReloadCommandConfigured;
 
-    private Task<ReloadResult> ApplyDnsmasqAsync(bool restart, CancellationToken ct) =>
-        _applyCommandExecutor != null
-            ? restart ? _applyCommandExecutor.RestartAsync(ct) : _applyCommandExecutor.ReloadAsync(ct)
-            : restart ? _reloadService.RestartAsync(ct) : _reloadService.ReloadAsync(ct);
+    private async Task<ReloadResult> ApplyDnsmasqAsync(bool restart, CancellationToken ct)
+    {
+        try
+        {
+            return await (_applyCommandExecutor != null
+                ? restart ? _applyCommandExecutor.RestartAsync(ct) : _applyCommandExecutor.ReloadAsync(ct)
+                : restart ? _reloadService.RestartAsync(ct) : _reloadService.ReloadAsync(ct));
+        }
+        catch (Exception ex)
+        {
+            // A thrown apply has no confirmed process-completion boundary. Still restore files,
+            // but never launch a potentially overlapping recovery command.
+            _operationCoordinator?.BlockFurtherOperations(
+                "DNS apply completion could not be confirmed. Check the daemon and restart the UI before trying again.");
+            return new ReloadResult(false, -1, null, ex.Message) { CleanupCompleted = false };
+        }
+    }
 
     private async Task<ReloadResult> ApplyDnsmasqForRecoveryAsync(bool restart)
     {
@@ -707,23 +700,10 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
     private async Task<(bool Success, string? Error)> RestoreOriginalTargetsAsync(
         IReadOnlyList<OriginalTargetState> originalTargets)
     {
-        using var recovery = new CancellationTokenSource(_recoveryTimeout);
-        var errors = new List<string>();
-        foreach (var original in originalTargets)
-        {
-            try
-            {
-                await AtomicFileWriter.RestoreSnapshotAsync(original.Snapshot, recovery.Token);
-                _logger.LogInformation("Restored {Kind} to its pre-transaction snapshot: {TargetPath}", original.Target.Kind, original.Target.TargetPath);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Could not restore {Kind} to its pre-transaction snapshot: {TargetPath}", original.Target.Kind, original.Target.TargetPath);
-                errors.Add($"{original.Target.TargetPath}: {ex.Message}");
-            }
-        }
-
-        return errors.Count == 0 ? (true, null) : (false, string.Join("; ", errors));
+        var result = await FileRecovery.RestoreAllAsync(originalTargets.Select(target => target.Snapshot), _recoveryTimeout, _logger);
+        _configSetCache.Invalidate();
+        _hostsCache?.Invalidate();
+        return result;
     }
 
     private static string? AppendRollbackStatus(

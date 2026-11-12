@@ -47,7 +47,9 @@ public sealed class ConfigValidationService : IConfigValidationService
         if (!string.IsNullOrWhiteSpace(run.ExceptionMessage))
             stderr = (string.IsNullOrEmpty(stderr) ? "" : stderr + "\n") + run.ExceptionMessage;
 
-        var success = run.ExitCode == 0;
+        if (!run.CleanupCompleted)
+            stderr = (string.IsNullOrEmpty(stderr) ? "" : stderr + "\n") + "Validation process cleanup could not be confirmed.";
+        var success = run.ExitCode == 0 && run.CleanupCompleted && !run.Cancelled && !run.TimedOut;
         if (!success)
             _logger.LogWarning("Config validation failed: exit {ExitCode}, stderr: {Stderr}", run.ExitCode, stderr);
 

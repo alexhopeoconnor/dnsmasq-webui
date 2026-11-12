@@ -11,6 +11,12 @@ permissions:
   contents: read
 
 jobs:
+  packages:
+    # The tag workflow invokes this same package gate after validation. Normal
+    # branches and pull requests exercise it too, before a release tag exists.
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    uses: ./.github/workflows/packages.yml
+
   tests:
     runs-on: ubuntu-24.04
     steps:

@@ -25,12 +25,24 @@ public class ReloadService : IReloadService
     /// use RestartCommand as a fallback: callers that need a restart must opt into it explicitly.
     /// </summary>
     public Task<ReloadResult> ReloadAsync(CancellationToken ct = default) =>
-        _coordinator.ExecuteAsync(operationCt => _executor.ReloadAsync(operationCt), ct);
+        ExecuteAsync(_executor.ReloadAsync, ct);
 
     /// <summary>
     /// Restarts dnsmasq so it re-reads the complete configuration and include topology.
     /// ReloadCommand/SIGHUP is never used as a fallback here.
     /// </summary>
     public Task<ReloadResult> RestartAsync(CancellationToken ct = default) =>
-        _coordinator.ExecuteAsync(operationCt => _executor.RestartAsync(operationCt), ct);
+        ExecuteAsync(_executor.RestartAsync, ct);
+
+    private async Task<ReloadResult> ExecuteAsync(Func<CancellationToken, Task<ReloadResult>> operation, CancellationToken ct)
+    {
+        try
+        {
+            return await _coordinator.ExecuteAsync(operation, ct);
+        }
+        catch (DnsmasqOperationsBlockedException ex)
+        {
+            return new ReloadResult(false, -1, null, ex.Message) { CleanupCompleted = false };
+        }
+    }
 }

@@ -56,6 +56,7 @@ public record EffectiveConfigSaveResult(
     /// <summary>Machine-readable error codes for <see cref="ErrorCode"/>.</summary>
     public static class ErrorCodes
     {
+        public const string OperationBlocked = "operation_blocked";
         public const string NoChanges = "no_changes";
         public const string MissingManagedPath = "missing_managed_path";
         public const string WriteFailed = "write_failed";

@@ -30,25 +30,49 @@ Chromium by invoking the generated Playwright assembly through `dotnet exec`, an
 `--skip-browser-install` only when Chromium is already installed for Playwright.
 It requires Docker, curl, jq, awk, sed, and the pinned .NET SDK.
 
+For a focused development check, set `DNSMASQ_WEBUI_BROWSER_TEST_FILTER` to a
+`dotnet test` filter. It is intersected with each route's supported scenarios;
+such a run does not establish full browser acceptance.
+
+```sh
+DNSMASQ_WEBUI_BROWSER_TEST_FILTER='FullyQualifiedName~Settings_and_both_live_log_panels' \
+  ./scripts/run-browser-tests.sh --skip-browser-install
+```
+
 ## What the runner proves
 
 The suite uses accessible roles, labels, titles, and names wherever the UI
-provides them. It runs both of these targets against the same disposable DNS
+provides them. It runs these targets against the same disposable DNS
 fixture:
 
-- Direct loopback application URL.
-- Authenticated Nginx proxy at `/dns/`, with `Application__PathBase=/dns` set
-  before the application starts. The proxy strips `/dns` before forwarding,
+- Direct loopback application URL at `/`.
+- A focused authenticated Nginx root-route check for settings, live logs, and downloads.
+- Authenticated Nginx proxy at `/dns/`, after recreating only the disposable app
+  with `Application__PathBase=/dns`. The proxy strips `/dns` before forwarding,
   while the application emits `/dns` URLs for assets, navigation, downloads, and
   the Blazor circuit. Playwright sends the fixture's HTTP Basic credentials via
-  `HttpCredentials`, not by bypassing authentication.
+  `HttpCredentials`. The runner checks that requests without credentials return HTTP 401.
 
 The workflows cover managed Hosts create/edit/delete with real DNS queries;
 managed `host-record` configuration save/restart with real DNS queries; MX
 defaults; a cross-page DNS + DHCP + Hosts staged save; stale draft rejection
 after a true external file edit and refresh; a forced apply failure whose
-automatic rollback restores the previous live DNS answer; advanced-record
-selection; navigation-loss warning; and proxy path-base/download URL behavior.
+automatic rollback restores the previous live DNS answer; every advanced-record
+template through the selector and keyboard; navigation-loss warning; and
+proxy path-base assets and navigation.
+Refresh checks cover both local editor input and shared staged changes, and prove
+that discarding the draft clears the browser's unload warning.
+
+The manual-restore case first makes automatic file recovery fail in the disposable
+fixture, repairs that obstacle, and introduces a distinct newer live configuration.
+It then fails the manual restore's apply command and verifies recovery of the
+immediately preceding file bytes, permissions, ownership, and DNS answers.
+
+Settings/log acceptance changes the runtime log level through the UI and checks
+it survives a new document. It observes a new DNS query and a new application
+warning in the open log panels, then downloads and checks both log files through
+the public URL. The same checks run directly, through authenticated `/`, and
+through authenticated `/dns/`.
 
 The runner derives its positive and negative DNS checks from the isolated
 Compose project's `dhcp-client-dns-a` container. It also passes scoped external
@@ -80,6 +104,7 @@ are useful for a bespoke disposable fixture or for narrowing an investigation:
 | `DNSMASQ_WEBUI_BROWSER_DNS_COMMAND` / `DNSMASQ_WEBUI_BROWSER_DNS_ABSENT_COMMAND` | Shell probes with safely quoted `{name}` and `{address}` substitutions. |
 | `DNSMASQ_WEBUI_BROWSER_EXTERNAL_EDIT_COMMAND` | Disposable-file edit used by the stale-draft conflict test. |
 | `DNSMASQ_WEBUI_BROWSER_APPLY_FAILURE_COMMAND` | Arms one isolated post-write restart failure for rollback coverage. |
+| `DNSMASQ_WEBUI_BROWSER_MANUAL_RESTORE_COMMAND` | Controls the disposable manual-restore fixture with quoted `{action}`, `{name}`, and `{address}` substitutions. |
 | `DNSMASQ_WEBUI_BROWSER_CONFIG_APPLY_COMMAND` | Independent post-save/restart probe. |
 | `DNSMASQ_WEBUI_BROWSER_LOG_COMMAND` | Captures fixture logs beside failure artifacts. |
 | `DNSMASQ_WEBUI_BROWSER_FAULT_COMMAND` | Arms a deterministic one-shot server-side failure for Retry coverage. |

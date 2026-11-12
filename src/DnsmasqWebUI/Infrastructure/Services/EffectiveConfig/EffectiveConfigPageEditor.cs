@@ -1,4 +1,5 @@
 using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig.Abstractions;
+using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig.Metadata;
 using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig.Validation.Abstractions;
 using DnsmasqWebUI.Models.Dnsmasq;
 using DnsmasqWebUI.Models.Dnsmasq.EffectiveConfig;
@@ -68,14 +69,22 @@ public sealed class EffectiveConfigPageEditor : IEffectiveConfigPageEditor
         foreach (var (field, newValue) in changes)
         {
             var descriptor = ResolveDescriptor(status, field);
-            if (descriptor == null) continue;
+            if (descriptor == null)
+                throw new InvalidOperationException($"The {field.OptionName} option is no longer available. Refresh the configuration and try again.");
+            if (descriptor.IsMultiValue)
+                throw new InvalidOperationException($"The {field.OptionName} option requires a list editor.");
+            if (descriptor.IsCapabilityDisabled)
+                throw new InvalidOperationException(descriptor.CapabilityDisabledReason ?? $"The {field.OptionName} option is unsupported by this dnsmasq build.");
+            var source = descriptor.GetSource();
+            if (!EffectiveConfigManagedOverridePolicy.CanEditFromUi(field.OptionName, false, source))
+                throw new InvalidOperationException(source?.GetReadOnlyTooltip() ?? $"The {field.OptionName} option is read-only.");
+            var error = descriptor.Validate(newValue);
+            if (error is not null)
+                throw new InvalidOperationException($"{field.OptionName}: {error}");
 
             var pending = GetPendingOptionChange(field);
-            var baseValue = descriptor.IsMultiValue
-                ? (object?)(descriptor.GetItems()?.Select(i => i.Value).ToList() ?? new List<string>())
-                : descriptor.GetValue();
+            var baseValue = descriptor.GetValue();
             var oldValue = pending is null ? baseValue : pending.OldValue;
-            var source = descriptor.GetSource() ?? descriptor.GetItems()?.FirstOrDefault()?.Source;
             commits.Add(new EffectiveConfigEditCommittedArgs(
                 field.SectionId, field.OptionName, oldValue, newValue, source?.FilePath));
         }

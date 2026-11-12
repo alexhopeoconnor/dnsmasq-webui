@@ -211,6 +211,16 @@ validate_safe_mount_paths() {
   MOUNT_DIR="$MOUNT_ABSOLUTE"
 }
 
+# Report permission failures instead of claiming a partial cleanup succeeded.
+# Preparation-only mode never invokes Docker, even when privileged container
+# files need to be removed by the caller separately.
+clear_mount_contents() {
+  if ! find "$MOUNT_DIR" -mindepth 1 -depth -delete; then
+    echo "Error: mount cleanup is incomplete: $MOUNT_DIR. Remove files owned by the container, then retry." >&2
+    return 1
+  fi
+}
+
 resolve_dnsmasq_version() {
   if [ "$DNSMASQ_VERSION" != "latest" ]; then
     return 0
@@ -328,7 +338,7 @@ if [ "$STOP" = true ] || [ "$TIDY" = true ]; then
   if [ "$TIDY" = true ]; then
     if [ -d "$MOUNT_DIR" ]; then
       echo "Clearing mount directory: $MOUNT_DIR"
-      find "$MOUNT_DIR" -mindepth 1 -delete 2>/dev/null || true
+      clear_mount_contents
       echo "Mount directory cleared."
     else
       echo "Mount directory $MOUNT_DIR does not exist; nothing to clear."
@@ -363,7 +373,7 @@ mkdir -p "$MOUNT_DIR"
 
 if [ "$CLEAR" = true ]; then
   echo "Clearing mount directory: $MOUNT_DIR"
-  find "$MOUNT_DIR" -mindepth 1 -delete 2>/dev/null || true
+  clear_mount_contents
 fi
 
 # Exclude sample leases (harness creates real lease file) and app-managed filenames so rebuilds preserve
@@ -380,7 +390,10 @@ fi
 
 if [ "$RESET_MANAGED" = true ]; then
   echo "Removing app-managed files (*dnsmasq-webui*.conf / *dnsmasq-webui*.hosts) under $MOUNT_DIR"
-  find "$MOUNT_DIR" \( -name '*dnsmasq-webui*.conf' -o -name '*dnsmasq-webui*.hosts' \) -type f -delete 2>/dev/null || true
+  if ! find "$MOUNT_DIR" \( -name '*dnsmasq-webui*.conf' -o -name '*dnsmasq-webui*.hosts' \) -type f -delete; then
+    echo "Error: managed-file reset is incomplete: $MOUNT_DIR." >&2
+    exit 1
+  fi
 fi
 
 echo "Mount directory ready: $MOUNT_DIR (source: $SOURCE_DIR)."

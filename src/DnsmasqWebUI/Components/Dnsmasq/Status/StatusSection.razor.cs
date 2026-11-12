@@ -11,6 +11,8 @@ public partial class StatusSection : IDisposable
 {
     private DnsmasqServiceStatus? _status;
     private bool _refreshing;
+    private string? _loadError;
+    private bool _disposed;
     private int _intervalSeconds;
     private readonly CancellationTokenSource _cts = new();
     private Timer? _timer;
@@ -32,66 +34,67 @@ public partial class StatusSection : IDisposable
     {
         _intervalSeconds = RefreshIntervalSeconds;
         await RefreshAsync();
-        _timer = new Timer(
-            _ => _ = InvokeAsync(OnRefreshTick),
-            null,
-            TimeSpan.FromSeconds(_intervalSeconds),
-            TimeSpan.FromSeconds(_intervalSeconds));
+        RestartTimer();
     }
 
     protected override void OnParametersSet()
     {
         if (RefreshIntervalSeconds == _intervalSeconds) return;
         _intervalSeconds = RefreshIntervalSeconds;
+        RestartTimer();
+    }
+
+    private void RestartTimer()
+    {
         _timer?.Dispose();
+        if (_disposed) return;
         _timer = new Timer(
             _ => _ = InvokeAsync(OnRefreshTick),
             null,
-            TimeSpan.FromSeconds(_intervalSeconds),
-            TimeSpan.FromSeconds(_intervalSeconds));
+            TimeSpan.FromSeconds(Math.Max(1, _intervalSeconds)),
+            TimeSpan.FromSeconds(Math.Max(1, _intervalSeconds)));
     }
 
     private async Task OnRefreshTick()
     {
-        if (_cts.Token.IsCancellationRequested) return;
+        if (_disposed) return;
         await RefreshAsync();
-        StateHasChanged();
     }
-
-    private static readonly TimeSpan MinUpdatingDuration = TimeSpan.FromSeconds(1);
 
     private Task InvokeReloadAsync() => OnReloadRequested.InvokeAsync();
 
     private async Task RefreshAsync()
     {
-        var started = DateTime.UtcNow;
+        if (_disposed || _refreshing) return;
+        var token = _cts.Token;
         _refreshing = true;
+        _loadError = null;
         StateHasChanged();
         try
         {
-            var token = _cts.Token;
-            _status = await StatusClient.GetStatusAsync(token);
+            var next = await StatusClient.GetStatusAsync(token);
+            if (!_disposed && !token.IsCancellationRequested)
+                _status = next;
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch
         {
-            // Don't overwrite on background refresh
+            if (!_disposed)
+                _loadError = _status == null
+                    ? "Could not load service status. Try again."
+                    : "Could not refresh service status. Showing previously loaded data. Try again.";
         }
         finally
         {
-            var elapsed = DateTime.UtcNow - started;
-            var remaining = MinUpdatingDuration - elapsed;
-            if (remaining > TimeSpan.Zero)
-            {
-                try { await Task.Delay(remaining, _cts.Token).ConfigureAwait(false); }
-                catch (OperationCanceledException) { }
-            }
             _refreshing = false;
+            if (!_disposed)
+                await InvokeAsync(StateHasChanged);
         }
     }
 
     public void Dispose()
     {
+        _disposed = true;
         _timer?.Dispose();
         _timer = null;
         _cts.Cancel();

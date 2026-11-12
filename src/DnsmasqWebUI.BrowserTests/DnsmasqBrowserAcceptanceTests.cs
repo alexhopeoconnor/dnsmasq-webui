@@ -1,5 +1,6 @@
 using Microsoft.Playwright;
 using Xunit;
+using static Microsoft.Playwright.Assertions;
 
 namespace DnsmasqWebUI.BrowserTests;
 
@@ -187,6 +188,43 @@ public sealed class DnsmasqBrowserAcceptanceTests : BrowserScenarioTest
         });
 
     [BrowserFact]
+    public Task Failed_manual_restore_recovers_the_immediately_previous_files_and_DNS_answers() =>
+        RunScenarioAsync(async () =>
+        {
+            var rejectedHost = NewTestHost();
+            var currentHost = NewTestHost();
+            const string address = "192.0.2.241";
+            await ControlManualRestoreFixtureAsync("snapshot", currentHost, address);
+            try
+            {
+                await StageHostRecordAsync(rejectedHost, "192.0.2.242");
+                await RequireConfiguredCommandAsync(Settings.ApplyFailureCommand + " --block-file-recovery",
+                    "DNSMASQ_WEBUI_BROWSER_APPLY_FAILURE_COMMAND");
+                await OpenSaveDialogAsync();
+                var dialog = Page.GetByRole(AriaRole.Dialog, new() { Name = "Save effective config changes", Exact = true });
+                await dialog.GetByRole(AriaRole.Button, new() { Name = "Save", Exact = true }).ClickAsync();
+                await Expect(dialog.GetByRole(AriaRole.Button, new() { Name = "Restore backups", Exact = true })).ToBeVisibleAsync();
+
+                // Repair the deliberate recovery obstacle and establish a newer live state.
+                // A failed manual restore must recover this state, not leave the older backup active.
+                await ControlManualRestoreFixtureAsync("prepare", currentHost, address);
+                await VerifyDnsAsync(currentHost, address);
+                await RequireConfiguredCommandAsync(Settings.ApplyFailureCommand,
+                    "DNSMASQ_WEBUI_BROWSER_APPLY_FAILURE_COMMAND");
+                await dialog.GetByRole(AriaRole.Button, new() { Name = "Restore backups", Exact = true }).ClickAsync();
+                await Expect(dialog.Locator(".ec-save-modal-alert-text"))
+                    .ToContainTextAsync("state immediately before restore was recovered");
+                await ControlManualRestoreFixtureAsync("verify", currentHost, address);
+                await VerifyDnsAsync(currentHost, address);
+                await VerifyDnsAbsentAsync(rejectedHost);
+            }
+            finally
+            {
+                await ControlManualRestoreFixtureAsync("cleanup", currentHost, address);
+            }
+        });
+
+    [BrowserFact]
     public Task Shared_staged_changes_survive_internal_navigation_without_a_loss_prompt() =>
         RunScenarioAsync(async () =>
         {
@@ -297,10 +335,11 @@ public sealed class DnsmasqBrowserAcceptanceTests : BrowserScenarioTest
             Page.Dialog += handler;
             try
             {
-                await Page.GetByRole(AriaRole.Link, new() { Name = "Hosts", Exact = true }).ClickAsync();
+                var navigation = Page.GetByRole(AriaRole.Link, new() { Name = "Hosts", Exact = true }).ClickAsync();
                 var dialog = await prompt.Task.WaitAsync(Settings.Timeout);
                 Xunit.Assert.Contains("unfinished form input", dialog.Message, StringComparison.OrdinalIgnoreCase);
                 await dialog.DismissAsync();
+                await navigation;
             }
             finally
             {
@@ -313,7 +352,166 @@ public sealed class DnsmasqBrowserAcceptanceTests : BrowserScenarioTest
         });
 
     [BrowserFact]
-    public Task Advanced_record_selector_and_proxy_path_base_use_accessible_routes() =>
+    public Task Refresh_warns_for_local_and_staged_work_and_discard_clears_the_warning() =>
+        RunScenarioAsync(async () =>
+        {
+            await NavigateAsync("dns-records");
+            await WaitForHeadingAsync("DNS Records");
+            var target = Page.GetByLabel("mx-target", new() { Exact = true });
+            var draft = $"unsaved-{Guid.NewGuid():N}.browser.test";
+            await target.FillAsync(draft);
+            await Expect(Page.GetByRole(AriaRole.Button, new() { Name = "Reset MX inputs", Exact = true })).ToBeVisibleAsync();
+            await DismissReloadWarningAsync();
+            await Expect(target).ToHaveValueAsync(draft);
+
+            await Page.GetByRole(AriaRole.Button, new() { Name = "Apply MX defaults", Exact = true }).ClickAsync();
+            await Page.GetByRole(AriaRole.Status).WaitForAsync();
+            await DismissReloadWarningAsync();
+            await Expect(target).ToHaveValueAsync(draft);
+
+            var confirmation = new TaskCompletionSource<IDialog>(TaskCreationOptions.RunContinuationsAsynchronously);
+            EventHandler<IDialog> confirmHandler = (_, dialog) => confirmation.TrySetResult(dialog);
+            Page.Dialog += confirmHandler;
+            try
+            {
+                var exit = Page.GetByRole(AriaRole.Button, new() { Name = "Exit edit mode", Exact = true }).ClickAsync();
+                var dialog = await confirmation.Task.WaitAsync(Settings.Timeout);
+                Xunit.Assert.Contains("Discard unsaved changes", dialog.Message);
+                await dialog.AcceptAsync();
+                await exit;
+            }
+            finally
+            {
+                Page.Dialog -= confirmHandler;
+            }
+            await Expect(Page.GetByTitle("Edit effective config", new() { Exact = true })).ToBeVisibleAsync();
+
+            var unexpected = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            EventHandler<IDialog> unexpectedHandler = async (_, dialog) =>
+            {
+                unexpected.TrySetResult(dialog.Type);
+                await dialog.AcceptAsync();
+            };
+            Page.Dialog += unexpectedHandler;
+            try
+            {
+                await Page.ReloadAsync(new() { WaitUntil = WaitUntilState.DOMContentLoaded });
+                await WaitForHeadingAsync("DNS Records");
+                Xunit.Assert.False(unexpected.Task.IsCompleted, "Discard must remove the external-navigation warning.");
+                await Expect(target).Not.ToHaveValueAsync(draft);
+            }
+            finally
+            {
+                Page.Dialog -= unexpectedHandler;
+            }
+        });
+
+    [BrowserFact]
+    public Task Advanced_record_selector_opens_every_template_with_mouse_and_keyboard() =>
+        RunScenarioAsync(async () =>
+        {
+            await NavigateAsync("dns-records");
+            await WaitForHeadingAsync("DNS Records");
+            var selector = Page.GetByLabel("Advanced record type", new() { Exact = true });
+            var values = await selector.Locator("option[value]:not([value=''])")
+                .EvaluateAllAsync<string[]>("options => options.map(option => option.value)");
+            Xunit.Assert.NotEmpty(values);
+            var add = Page.GetByRole(AriaRole.Button, new() { Name = "Add advanced record", Exact = true });
+            var editor = Page.Locator(".dns-record-editor-panel");
+            for (var index = 0; index < values.Length; index++)
+            {
+                var title = await selector.Locator($"option[value='{values[index]}']").InnerTextAsync();
+                await selector.SelectOptionAsync(values[index]);
+                await add.ClickAsync();
+                await Expect(editor.GetByRole(AriaRole.Heading, new() { Name = title, Exact = true })).ToBeVisibleAsync();
+                await editor.GetByRole(AriaRole.Button, new() { Name = "Cancel", Exact = true }).ClickAsync();
+                await Expect(editor).ToBeHiddenAsync();
+
+                // Real keyboard input exercises the native select and the Add button's tab order.
+                await selector.FocusAsync();
+                // Keep the native menu open while moving, committing one change with Enter.
+                // Sending several collapsed-select changes outruns a remote Blazor render and
+                // tests event transport timing instead of the user's menu selection.
+                await selector.PressAsync("Space");
+                await selector.PressAsync("Home");
+                for (var step = 0; step <= index; step++)
+                    await selector.PressAsync("ArrowDown");
+                await selector.PressAsync("Enter");
+                await Expect(selector).ToHaveValueAsync(values[index]);
+                // The interactive server must process the selection before the formerly
+                // disabled button participates in keyboard tab order.
+                await Expect(add).ToBeEnabledAsync();
+                await selector.PressAsync("Tab");
+                await Expect(add).ToBeFocusedAsync();
+                await add.PressAsync("Enter");
+                await Expect(editor.GetByRole(AriaRole.Heading, new() { Name = title, Exact = true })).ToBeVisibleAsync();
+                await editor.GetByRole(AriaRole.Button, new() { Name = "Cancel", Exact = true }).ClickAsync();
+                await Expect(editor).ToBeHiddenAsync();
+            }
+        });
+
+    [BrowserFact]
+    public Task Settings_and_both_live_log_panels_and_downloads_work_through_the_public_URL() =>
+        RunScenarioAsync(async () =>
+        {
+            await NavigateAsync("");
+            await WaitForHeadingAsync("Service configuration");
+            var daemonLogs = Page.Locator("#dnsmasq-logs-pre");
+            var appLogs = Page.Locator("#app-logs-pre");
+            await Expect(daemonLogs).ToContainTextAsync("dnsmasq");
+            await Expect(appLogs).ToContainTextAsync("Dnsmasq");
+
+            var level = Page.GetByLabel("Log level", new() { Exact = true });
+            await Expect(level).ToBeEnabledAsync();
+            var originalLevel = await level.InputValueAsync();
+            var updatedLevel = originalLevel == "Debug" ? "Information" : "Debug";
+            try
+            {
+                await level.SelectOptionAsync(updatedLevel);
+                await Expect(level).ToBeEnabledAsync();
+                await NavigateAsync("");
+                await WaitForHeadingAsync("Service configuration");
+                await Expect(level).ToHaveValueAsync(updatedLevel);
+
+                // A real DNS query must arrive in the open panel without clicking Refresh.
+                var query = NewTestHost();
+                await VerifyDnsAbsentAsync(query);
+                await Expect(daemonLogs).ToContainTextAsync(query, new() { Timeout = 30000 });
+                // This retired endpoint emits an application warning. Compare the count so an
+                // old snapshot cannot make a broken subscription look successful.
+                const string warning = "Rejected request to retired raw managed-config endpoint";
+                var before = (await appLogs.InnerTextAsync()).Split(warning).Length;
+                var response = await Page.APIRequest.GetAsync(Settings.Route("api/config/managed").ToString());
+                Xunit.Assert.Equal(410, response.Status);
+                await Page.WaitForFunctionAsync(
+                    "args => (document.querySelector('#app-logs-pre')?.textContent || '').split(args.warning).length > args.before",
+                    new { warning, before });
+
+                var downloads = Page.GetByRole(AriaRole.Link, new() { Name = "Download logs", Exact = true });
+                await Expect(downloads).ToHaveCountAsync(2);
+                for (var index = 0; index < 2; index++)
+                {
+                    var link = downloads.Nth(index);
+                    var href = await link.GetAttributeAsync("href");
+                    var resolved = new Uri(new Uri(Page.Url), href!);
+                    Xunit.Assert.StartsWith(Settings.Target.AbsolutePath, resolved.AbsolutePath);
+                    var download = await Page.RunAndWaitForDownloadAsync(() => link.ClickAsync());
+                    Xunit.Assert.Null(await download.FailureAsync());
+                    var path = await download.PathAsync();
+                    Xunit.Assert.NotNull(path);
+                    var content = await File.ReadAllTextAsync(path!);
+                    Xunit.Assert.Contains(index == 0 ? query : warning, content);
+                }
+            }
+            finally
+            {
+                await level.SelectOptionAsync(originalLevel);
+                await Expect(level).ToBeEnabledAsync();
+            }
+        });
+
+    [BrowserFact]
+    public Task Proxy_path_base_preserves_assets_and_navigation() =>
         RunScenarioAsync(async () =>
         {
             RequireExpectedPathBase();
@@ -323,39 +521,34 @@ public sealed class DnsmasqBrowserAcceptanceTests : BrowserScenarioTest
             var scrollCueAvailable = await Page.EvaluateAsync<bool>(
                 "async () => (await fetch('js/modules/table-scroll-cue.js')).ok");
             Xunit.Assert.True(scrollCueAvailable, "The table-scroll module must retain the configured path base.");
-
-            await Page.GetByLabel("Advanced record type", new() { Exact = true }).SelectOptionAsync("caa-record");
-            var add = Page.GetByRole(AriaRole.Button, new() { Name = "Add advanced record", Exact = true });
-            Xunit.Assert.True(await add.IsEnabledAsync());
-            await add.ClickAsync();
-            var editor = Page.Locator(".dns-record-editor-panel");
-            await editor.WaitForAsync();
-            await editor.GetByRole(AriaRole.Heading, new() { Name = "CAA", Exact = true }).WaitForAsync();
-            await editor.GetByRole(AriaRole.Button, new() { Name = "Cancel", Exact = true }).ClickAsync();
-            await editor.WaitForAsync(new LocatorWaitForOptions { State = WaitForSelectorState.Hidden });
-
             await Page.GetByRole(AriaRole.Link, new() { Name = "Hosts", Exact = true }).ClickAsync();
             await WaitForHeadingAsync("Hosts Configuration");
             AssertWithinExpectedPathBase();
-
-            await NavigateAsync("");
-            AssertWithinExpectedPathBase();
-            var downloads = Page.GetByRole(AriaRole.Link, new() { Name = "Download logs", Exact = true });
-            if (await downloads.CountAsync() > 0)
-            {
-                var href = await downloads.First.GetAttributeAsync("href");
-                Xunit.Assert.False(string.IsNullOrWhiteSpace(href));
-                var resolved = new Uri(new Uri(Page.Url), href!);
-                var expected = Settings.ExpectedPathBase!;
-                Xunit.Assert.True(
-                    string.Equals(resolved.AbsolutePath, expected, StringComparison.Ordinal) ||
-                    resolved.AbsolutePath.StartsWith(expected + "/", StringComparison.Ordinal),
-                    $"Expected download URL '{resolved}' to retain path base '{expected}'.");
-            }
         });
 
     private Task WaitForHeadingAsync(string name) =>
         Page.GetByRole(AriaRole.Heading, new() { Name = name, Exact = true }).WaitForAsync();
+
+    private async Task DismissReloadWarningAsync()
+    {
+        var prompt = new TaskCompletionSource<IDialog>(TaskCreationOptions.RunContinuationsAsynchronously);
+        EventHandler<IDialog> handler = (_, dialog) => prompt.TrySetResult(dialog);
+        Page.Dialog += handler;
+        try
+        {
+            // Trigger the real browser unload event without asking Playwright to wait for a
+            // new document that dismissing the warning deliberately prevents.
+            var reload = Page.EvaluateAsync("() => window.location.reload()");
+            var dialog = await prompt.Task.WaitAsync(Settings.Timeout);
+            Xunit.Assert.Equal("beforeunload", dialog.Type);
+            await dialog.DismissAsync();
+            await reload;
+        }
+        finally
+        {
+            Page.Dialog -= handler;
+        }
+    }
 
     private async Task FillCurrentHostEditorAsync(string address, string host)
     {

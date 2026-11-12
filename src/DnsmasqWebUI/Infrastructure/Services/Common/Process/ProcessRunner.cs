@@ -46,7 +46,8 @@ public sealed class ProcessRunner : IProcessRunner
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to run command");
-            return new ProcessRunResult(null, "", "", false, ex.Message);
+            // Failed setup has only best-effort cleanup; do not advertise a safe retry boundary.
+            return new ProcessRunResult(null, "", "", false, ex.Message, CleanupCompleted: false);
         }
     }
 
@@ -84,11 +85,13 @@ public sealed class ProcessRunner : IProcessRunner
 
         var process = new System.Diagnostics.Process { StartInfo = startInfo };
 
-        var channel = Channel.CreateUnbounded<ProcessOutputLine>(new UnboundedChannelOptions { SingleReader = false, SingleWriter = true });
+        var channel = Channel.CreateUnbounded<ProcessOutputLine>(new UnboundedChannelOptions { SingleReader = false, SingleWriter = false });
         process.Start();
         try
         {
-            if (!await WaitForDedicatedProcessGroupAsync(process, ct))
+            // Once launched, finish the bounded group handshake even if the caller cancels.
+            // WaitForExitAsync then performs the verified cleanup path for that cancellation.
+            if (!await WaitForDedicatedProcessGroupAsync(process, CancellationToken.None))
                 throw new InvalidOperationException(
                     "Unable to establish a dedicated process group for the DNS command.");
 

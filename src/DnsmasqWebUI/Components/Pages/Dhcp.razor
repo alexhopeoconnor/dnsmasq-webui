@@ -457,6 +457,10 @@ else if (_status != null)
 
         <section class="page-section">
             <h2 class="page-section-title">TFTP / PXE</h2>
+            @if (_tftpError != null)
+            {
+                <div class="alert alert-danger" role="alert">@_tftpError</div>
+            }
             @if (!pageState.TftpAvailable)
             {
                 <div class="alert alert-info small mb-3">@pageState.TftpUnavailableReason</div>
@@ -670,6 +674,7 @@ else if (_status != null)
     private Timer? _leasesRefreshTimer;
     private int _leasesRefreshIntervalSeconds = 5;
     private string? _error;
+    private string? _tftpError;
     private string? _message;
     private string? _loadError;
     private string? _leasesError;
@@ -1137,15 +1142,27 @@ else if (_status != null)
     {
         if (_status == null) return;
         var on = e.Value is bool b && b;
-        PageEditor.SetSingleValue(_status, EnableTftpField, on);
-        StateHasChanged();
+        TrySetTftpValue(EnableTftpField, on);
     }
 
     private void OnTftpRootChanged(ChangeEventArgs e)
     {
         if (_status == null) return;
         var v = e.Value?.ToString()?.Trim() ?? "";
-        PageEditor.SetSingleValue(_status, TftpRootField, string.IsNullOrEmpty(v) ? null : v);
+        TrySetTftpValue(TftpRootField, string.IsNullOrEmpty(v) ? null : v);
+    }
+
+    private void TrySetTftpValue(EffectiveConfigFieldRef field, object? value)
+    {
+        _tftpError = null;
+        try
+        {
+            PageEditor.SetSingleValue(_status!, field, value);
+        }
+        catch (InvalidOperationException ex)
+        {
+            _tftpError = ex.Message;
+        }
         StateHasChanged();
     }
 

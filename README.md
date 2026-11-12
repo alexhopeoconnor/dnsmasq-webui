@@ -36,6 +36,7 @@ dnsmasq-webui is designed as a **managed overlay**, not as a general-purpose edi
 - Your main config and other included sources remain visible with provenance but are treated as external inputs.
 - Safe last-wins settings can be overridden through the managed file; values that cannot be safely removed or negated remain protected.
 - Every save creates backups, validates dnsmasq, applies managed `.conf` changes with a full restart (or Hosts-only changes with a lightweight reload), and restores the previous managed files automatically if validation or apply fails.
+- Apply success is checked against the configured daemon status command. If an apply times out, is cancelled, or cannot confirm process cleanup, the app restores files without retrying the uncertain command. It reports **Manual recovery required** and blocks further mutations until an operator checks the command and daemon state and restarts the UI. This prevents an automatic recovery attempt from overlapping work still running in dnsmasq or a service manager.
 - Managed writes replace only regular, singly linked files. Existing owner, group, mode, ACLs and supported security labels are retained; new managed Hosts files are explicitly `0644` even under a restrictive umask. Symlinks, nonregular files, multiply linked files, and unsupported integrity/capability labels fail before replacement.
 - The Hosts page shows managed, system, `addn-hosts`, and `hostsdir` sources separately. Refresh before editing if an external tool also writes these files.
 - Refresh preserves a draft's original baseline. If the source changes externally, save refuses the stale draft until you explicitly discard/reload it; refresh never silently rebases an edit.
@@ -143,7 +144,9 @@ sudo ./scripts/install.sh --uninstall --purge --system   # Also remove /opt/dnsm
 
 ### Switching to a different release
 
-Re-run the install script with the same `--dir` (or default) and the desired `--version`. It downloads/builds into a sibling staging directory, runs the candidate’s side-effect-free `--version` check, preserves existing `appsettings*.json` and environment settings, then replaces the application directory. Old binaries and static assets are replaced completely; a previous installation is retained at the printed backup path. A failed activation or failed restart of a previously running UI restores that installation. This checks UI process startup, not DNS resolution after an application upgrade.
+Re-run the install script with the same `--dir` (or default) and the desired `--version`. It downloads/builds into a sibling staging directory, runs the candidate’s side-effect-free `--version` check, preserves existing `appsettings*.json` and environment settings, then replaces the application directory. New release settings remain available separately in `bundled-defaults/` for comparison. Old binaries and static assets are replaced completely; a previous installation is retained at the printed backup path. Previously stopped services remain stopped.
+
+For a previously running service, the installer waits for the application to finish hosted startup and acknowledge a one-time token with the service's current process ID. A failed activation, startup failure, or missing acknowledgement restores the previous installation and restarts its UI service. The default startup deadline is 30 seconds; use `DNSMASQ_INSTALL_STARTUP_TIMEOUT_SECONDS` for a slower machine. The temporary private `.dnsmasq-webui-startup/` directory is removed after verification or recovery. This verifies application startup; live DNS answers remain a separate acceptance check.
 
 `--set` changes only the keys supplied; other environment settings remain intact. New settings take precedence over existing values. Existing systemd environment files are preserved as data, including quoting and multiline records; **do not source them as shell scripts**. For manual runs, configure `appsettings.json` or pass explicit environment variables.
 
@@ -181,14 +184,16 @@ The self-contained publish **works in a container** (it’s a Linux binary). You
 **Example Dockerfile** (extend a Debian-based dnsmasq image with the [.NET native runtime dependencies](https://learn.microsoft.com/dotnet/core/install/linux) installed; choose a published release tag):
 
 ```dockerfile
-FROM your-dnsmasq-image:tag
+ARG DNSMASQ_BASE_IMAGE=your-dnsmasq-image:tag
+FROM ${DNSMASQ_BASE_IMAGE}
 # Install unzip if not present
 RUN apt-get update && apt-get install -y --no-install-recommends unzip curl ca-certificates && rm -rf /var/lib/apt/lists/*
 
 # Download and extract the release for linux-x64 (or match your base image: linux-musl-x64 for Alpine, etc.)
 ARG RID=linux-x64
 ARG VERSION=v0.0.11
-RUN curl -sSL "https://github.com/alexhopeoconnor/dnsmasq-webui/releases/download/${VERSION}/dnsmasq-webui-${RID}.zip" -o /tmp/app.zip \
+ARG RELEASE_BASE_URL=https://github.com/alexhopeoconnor/dnsmasq-webui/releases/download
+RUN curl -fsSL "${RELEASE_BASE_URL}/${VERSION}/dnsmasq-webui-${RID}.zip" -o /tmp/app.zip \
   && unzip -o /tmp/app.zip -d /app && rm /tmp/app.zip
 
 WORKDIR /app
@@ -533,6 +538,14 @@ sudo ./scripts/install.sh --uninstall --purge --system
 ./scripts/smoke-test-harness.sh --app-umask 0077 --fresh-managed-hosts
 ```
 
+For temporary interactive testing, use `./scripts/smoke-test-harness.sh --dnsmasq-version 2.93 --keep` and open the printed loopback URL. This runs the full fixture, real dnsmasq, and DHCP clients using an automatically allocated port and bridge network. UI changes live only in the reported temporary mount. The command prints a matching cleanup command, for example:
+
+```bash
+./scripts/cleanup-test-harness.sh /tmp/dnsmasq-webui-smoke.ABC123 dnsmasq-webui-smoke-12345
+```
+
+Use the actual mount and project printed by your run. Cleanup removes that project's containers, network, image tag and temporary data, including private backup files owned by the container. Shared Docker image layers and build cache remain reusable; the ordinary `testdata-mount` and other projects remain intact. Cleanup reports failures and can be retried. The normal harness's `--tidy`, `--clear`, and `--reset-managed` also report permission failures instead of claiming a partial deletion succeeded.
+
 ---
 
 ### Browser-to-DNS acceptance tests
@@ -545,10 +558,12 @@ Run the Playwright workflows against a fresh, disposable real-dnsmasq fixture:
 
 The runner is deliberately separate from the normal solution test run. It creates a unique
 `/tmp/dnsmasq-webui-smoke.*` mount and Compose project, refuses `TESTDATA_MOUNT`, tests both the
-direct application URL and an authenticated reverse proxy at `/dns/`, and removes only that
+direct application URL and authenticated reverse proxy paths at `/` and `/dns/`, and removes only that
 temporary fixture by default. It verifies managed Hosts, configuration restart, cross-page staged
 DNS/DHCP/Hosts saving, stale-draft conflict handling, rollback after a controlled failed apply,
-Retry recovery, navigation protection, and path-base links/downloads. Use `--keep` to retain the
+failed manual-restore recovery to the immediately preceding file metadata and DNS answers,
+Retry recovery, navigation protection, every advanced record template by mouse and keyboard,
+both live log panels, persisted settings, and actual downloads. Use `--keep` to retain the
 isolated fixture and inspect its reported project, mount, and rendered Compose file.
 
 The standalone project is intentionally outside `DnsmasqWebUI.sln`; after dependency lock files
@@ -661,7 +676,7 @@ TEST_SHELL=/bin/dash ./scripts/test-shell.sh
 
 CI runs the Release tests and shell checks under dash and BusyBox ash. Its DNS matrix uses pinned 2.91 and 2.93 source builds, a 2.93 DNSSEC/nftset build, and the distro package. A distro package below 2.91 must be rejected rather than silently bypassing the minimum version. The feature fixture checks compiled support and configuration syntax; it does not validate an external DNSSEC trust chain or change host nftables rules. Smoke fixtures explicitly set readable permissions and run the **container application process** with umask `0077`.
 
-The manual **Validate** workflow also provides a latest-upstream discovery run and records the resolved version. Release packaging depends on validation, checks all four expected archives, and publishes `SHA256SUMS`. `scripts/verify-publish.sh RID PUBLISH_DIR [VERSION]` checks payload completeness and runs `--version` in a matching glibc/musl container. Arm64 release jobs use GitHub's native `ubuntu-24.04-arm` runners rather than QEMU, which .NET does not support as a product-runtime validation environment. This is a packaged-runtime check with native dependencies (including ICU), not a complete UI/DNS integration test on each architecture. GitHub workflows run only after the changes are pushed.
+The manual **Validate** workflow also provides a latest-upstream discovery run and records the resolved version. Pull requests, branch pushes and release tags use the same reusable package verification workflow. Release publication depends on validation and the package gate, checks all four expected archives, and publishes `SHA256SUMS`. `scripts/verify-publish.sh RID PUBLISH_DIR [VERSION]` checks payload completeness and the pinned framework versions, then runs the bounded `--version` probe in a matching glibc/musl container. It requires a Docker host of the matching native architecture. Arm64 jobs use GitHub's native `ubuntu-24.04-arm` runners. This checks the packaged runtime with native dependencies (including ICU); full UI/DNS integration runs in the separate browser fixture. GitHub workflows run only after the changes are pushed.
 
 <!-- SUGGESTED SCREENSHOT: BROWSER SHOWING UI AGAINST TEST HARNESS -->
 

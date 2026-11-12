@@ -116,7 +116,7 @@ public static class AtomicFileWriter
         var temporaryPath = Path.Combine(directory, $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
         try
         {
-            await using (var stream = new FileStream(temporaryPath, new FileStreamOptions
+            using (var stream = new FileStream(temporaryPath, new FileStreamOptions
             {
                 Mode = FileMode.CreateNew,
                 Access = FileAccess.Write,
@@ -125,8 +125,10 @@ public static class AtomicFileWriter
                 UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
             }))
             {
-                await stream.WriteAsync(content, ct);
-                await stream.FlushAsync(ct);
+                // The writer is also used by synchronous runtime-settings callers. Do not
+                // capture their Blazor synchronization context while completing file I/O.
+                await stream.WriteAsync(content, ct).ConfigureAwait(false);
+                await stream.FlushAsync(ct).ConfigureAwait(false);
                 var metadata = restoreMetadata ?? before;
                 if (metadata != null)
                     metadata.ApplyTo(stream.SafeFileHandle);

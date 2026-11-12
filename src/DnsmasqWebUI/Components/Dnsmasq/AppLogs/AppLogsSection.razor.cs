@@ -138,12 +138,10 @@ public partial class AppLogsSection : IAsyncDisposable
         {
             await foreach (var payload in subscription.ReadAllAsync(_cts.Token))
             {
-                if (payload.Mode == "resync")
-                {
-                    await InvokeAsync(RequestRefreshAsync);
-                    continue;
-                }
-                await ApplyUpdateAsync(payload);
+                // Treat a local notification as a request for the current buffer snapshot.
+                // A queued payload may predate a manual refresh, so applying it directly can
+                // temporarily replace newer lines or duplicate lines already in that snapshot.
+                await InvokeAsync(RequestRefreshAsync);
             }
         }
         catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }

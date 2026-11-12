@@ -5,8 +5,11 @@
 @using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig.Validation
 @using DnsmasqWebUI.Infrastructure.Services.UI.Notifications.Abstractions
 @inject INotificationService NotificationService
+@using DnsmasqWebUI.Infrastructure.Services.UI.UnsavedWork.Abstractions
+@inject IUnsavedWorkRegistry UnsavedWork
+@implements IDisposable
 
-<div class="ec-field-value ec-field-value-multi ec-multi-list-editor" @onclick:stopPropagation="true">
+<div class="ec-field-value ec-field-value-multi ec-multi-list-editor" @onclick:stopPropagation="true" @oninput="MarkLocalInput" @onchange="MarkLocalInput">
     <ol class="ec-field-value-list">
         @if (_displayItems.Count > 0)
         {
@@ -131,6 +134,10 @@
     private DateTime _lastValidationErrorUtc;
 
     private List<ValueWithSource> _displayItems = new();
+    private ILocalUnsavedWorkRegistration? _localUnsavedWork;
+    protected override void OnInitialized() => _localUnsavedWork = UnsavedWork.RegisterLocalEditor();
+    private void MarkLocalInput() => _localUnsavedWork?.SetDirty(true);
+    public void Dispose() => _localUnsavedWork?.Dispose();
     private IReadOnlyList<string> _currentValues => _displayItems.Select(x => x.Value).ToList();
 
     protected override void OnParametersSet()
@@ -178,6 +185,7 @@
 
     private void CancelInline()
     {
+        _localUnsavedWork?.SetDirty(false);
         _editingIndex = null;
         _addingNew = false;
         _draftValue = "";

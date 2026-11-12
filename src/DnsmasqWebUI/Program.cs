@@ -99,6 +99,18 @@ app.UseStaticFiles();
 app.MapRazorComponents<App>()
     .AddInteractiveServerRenderMode();
 
+app.Lifetime.ApplicationStarted.Register(() =>
+{
+    try
+    {
+        InstallerStartupReceipt.WriteIfRequested(app.Environment.ContentRootPath, Environment.ProcessId);
+    }
+    catch (Exception ex)
+    {
+        app.Logger.LogError(ex, "Could not acknowledge installer startup; activation cannot be verified");
+    }
+});
+
 app.Run();
 
 static void WriteValidationFailure(OptionsValidationException ex)

@@ -11,7 +11,7 @@
     <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => AddCommonAsync(DnsRecordFamily.Mx)">MX</button>
     <button type="button" class="btn btn-sm btn-outline-primary" @onclick="() => AddCommonAsync(DnsRecordFamily.Srv)">SRV</button>
     <label for="advanced-record-type" class="visually-hidden">Advanced record type</label>
-    <select id="advanced-record-type" class="form-select form-select-sm w-auto" value="@_selectedOption" @onchange="SelectAdvanced">
+    <select id="advanced-record-type" class="form-select form-select-sm w-auto" @bind="_selectedOption" @bind:after="TrackSelection">
         <option value="">Choose advanced type…</option>
         @foreach (var template in DnsRecordAdvancedTemplates.All)
         {
@@ -31,9 +31,8 @@
 
     protected override void OnInitialized() => _registration = UnsavedWork.RegisterLocalEditor();
 
-    private void SelectAdvanced(ChangeEventArgs args)
+    private void TrackSelection()
     {
-        _selectedOption = args.Value?.ToString() ?? "";
         _registration?.SetDirty(!string.IsNullOrEmpty(_selectedOption));
     }
 

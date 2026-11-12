@@ -1,4 +1,8 @@
 using Bunit;
+using Bunit.TestDoubles;
+using DnsmasqWebUI.Components.EffectiveConfig;
+using DnsmasqWebUI.Models.Dnsmasq;
+using Microsoft.AspNetCore.Components;
 using DnsmasqWebUI.Components.DnsRecords.Editors;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.DnsRecords;
 using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig;
@@ -14,6 +18,61 @@ namespace DnsmasqWebUI.Tests.Components.Pages;
 
 public class DraftPageInteractionTests
 {
+    [Fact]
+    public Task DnsRecords_SaveRefreshSupersedesAnOlderRead() =>
+        AssertNewRefreshWinsAsync<DnsRecordsPage>();
+
+    [Fact]
+    public Task ResolverPolicy_SaveRefreshSupersedesAnOlderRead() =>
+        AssertNewRefreshWinsAsync<FiltersPage>();
+
+    private static async Task AssertNewRefreshWinsAsync<TPage>() where TPage : class, IComponent
+    {
+        await using var context = new PageInteractionTestContext();
+        var page = context.Render<TPage>();
+        var delayedRead = new TaskCompletionSource<DnsmasqServiceStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken oldRequest = default;
+        context.StatusClient.Handler = ct =>
+        {
+            oldRequest = ct;
+            // Intentionally model a provider that finishes after cancellation.
+            return delayedRead.Task;
+        };
+        var editor = page.FindComponent<Stub<EffectiveConfigSection>>();
+        var refresh = editor.Instance.Parameters.Get(p => p.OnSaveCompleted);
+        var firstRefresh = page.InvokeAsync(() => refresh.InvokeAsync());
+        page.WaitForAssertion(() => Assert.Equal(2, context.StatusClient.Calls));
+
+        var latest = PageInteractionTestContext.EmptyStatus() with { DnsmasqVersion = "latest" };
+        context.StatusClient.Handler = _ => Task.FromResult(latest);
+        await page.InvokeAsync(() => refresh.InvokeAsync());
+
+        Assert.True(oldRequest.IsCancellationRequested);
+        Assert.Same(latest, editor.Instance.Parameters.Get(p => p.Status));
+        delayedRead.SetResult(PageInteractionTestContext.EmptyStatus() with { DnsmasqVersion = "stale" });
+        await firstRefresh;
+        Assert.Same(latest, editor.Instance.Parameters.Get(p => p.Status));
+    }
+
+    [Fact]
+    public Task DnsRecords_NavigationCancelsPendingRead() => AssertDisposalCancelsReadAsync<DnsRecordsPage>();
+
+    [Fact]
+    public Task ResolverPolicy_NavigationCancelsPendingRead() => AssertDisposalCancelsReadAsync<FiltersPage>();
+
+    private static async Task AssertDisposalCancelsReadAsync<TPage>() where TPage : IComponent, IAsyncDisposable
+    {
+        await using var context = new PageInteractionTestContext();
+        var delayedRead = new TaskCompletionSource<DnsmasqServiceStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken pending = default;
+        context.StatusClient.Handler = ct => { pending = ct; return delayedRead.Task; };
+        var page = context.Render<TPage>();
+        page.WaitForAssertion(() => Assert.Equal(1, context.StatusClient.Calls));
+        await context.DisposeComponentsAsync();
+        Assert.True(pending.IsCancellationRequested);
+        delayedRead.SetResult(PageInteractionTestContext.EmptyStatus());
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

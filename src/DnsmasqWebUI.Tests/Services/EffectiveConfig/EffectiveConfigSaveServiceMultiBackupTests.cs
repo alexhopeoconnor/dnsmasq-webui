@@ -277,8 +277,12 @@ public class EffectiveConfigSaveServiceMultiBackupTests
         }
     }
 
-    [Fact]
-    public async Task RestoreAsync_WhenApplyFails_RestoresTheStateThatExistedBeforeRestore()
+    [Theory]
+    [InlineData(true, false, 2)]
+    [InlineData(false, false, 1)]
+    [InlineData(true, true, 1)]
+    public async Task RestoreAsync_WhenApplyFails_RestoresTheStateThatExistedBeforeRestore(
+        bool cleanupCompleted, bool throws, int expectedApplyCalls)
     {
         var dir = Path.Combine(Path.GetTempPath(), "dnsmasq-restore-apply-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -297,7 +301,7 @@ public class EffectiveConfigSaveServiceMultiBackupTests
         var setService = new DnsmasqConfigSetService(cache);
         try
         {
-            var reload = new StubReloadService(success: false);
+            var reload = new StubReloadService(success: false, cleanupCompleted: cleanupCompleted, throws: throws);
             var service = new EffectiveConfigSaveService(
                 setService,
                 new StubConfigService(),
@@ -317,8 +321,8 @@ public class EffectiveConfigSaveServiceMultiBackupTests
             Assert.True(result.ManualRecoveryRequired);
             Assert.Equal("before-restore\n", File.ReadAllText(target));
             Assert.Equal(originalMode, File.GetUnixFileMode(target));
-            // The first restart applies the candidate; the second tries to apply the recovered state.
-            Assert.Equal(2, reload.RestartCalls);
+            // Recovery apply is permitted only after the first command definitely completed.
+            Assert.Equal(expectedApplyCalls, reload.RestartCalls);
         }
         finally
         {
@@ -586,12 +590,18 @@ public class EffectiveConfigSaveServiceMultiBackupTests
     private sealed class StubReloadService : IReloadService
     {
         private readonly bool _success;
+        private readonly bool _cleanupCompleted;
+        private readonly bool _throws;
         public StubReloadService(
             bool success,
             bool restartCommandConfigured = true,
-            bool reloadCommandConfigured = true)
+            bool reloadCommandConfigured = true,
+            bool cleanupCompleted = true,
+            bool throws = false)
         {
             _success = success;
+            _cleanupCompleted = cleanupCompleted;
+            _throws = throws;
             RestartCommandConfigured = restartCommandConfigured;
             ReloadCommandConfigured = reloadCommandConfigured;
         }
@@ -617,7 +627,8 @@ public class EffectiveConfigSaveServiceMultiBackupTests
         private Task<ReloadResult> RunRestartAsync()
         {
             RestartCalls++;
-            return Task.FromResult(new ReloadResult(_success, _success ? 0 : 1, null, null));
+            if (_throws) throw new IOException("Apply completion unknown");
+            return Task.FromResult(new ReloadResult(_success, _success ? 0 : 1, null, null) { CleanupCompleted = _cleanupCompleted });
         }
     }
 

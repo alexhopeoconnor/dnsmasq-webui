@@ -15,6 +15,7 @@ BROWSER_PROJECT_DIR="$REPO_ROOT/src/DnsmasqWebUI.BrowserTests"
 BROWSER_DNS_QUERY="$SCRIPT_DIR/browser-dns-query.sh"
 BROWSER_RETRY_FAULT="$SCRIPT_DIR/browser-arm-retry-fault.sh"
 BROWSER_APPLY_FAILURE="$SCRIPT_DIR/browser-arm-apply-failure.sh"
+BROWSER_MANUAL_RESTORE="$SCRIPT_DIR/browser-manual-restore-fixture.sh"
 ARTIFACT_ROOT=${DNSMASQ_WEBUI_BROWSER_ARTIFACTS:-"$REPO_ROOT/artifacts/browser"}
 # Browser tests run from their build output directory. Normalize a caller-provided relative
 # artifact path before forwarding it so traces stay with the harness evidence rather than
@@ -26,6 +27,7 @@ esac
 DNSMASQ_VERSION=${DNSMASQ_WEBUI_BROWSER_DNSMASQ_VERSION:-2.93}
 DNSMASQ_FEATURES=${DNSMASQ_WEBUI_BROWSER_DNSMASQ_FEATURES:-default}
 APP_UMASK=${DNSMASQ_WEBUI_BROWSER_APP_UMASK:-0077}
+TEST_FILTER=${DNSMASQ_WEBUI_BROWSER_TEST_FILTER:-}
 KEEP=false
 INSTALL_BROWSER=true
 BROWSER_PROJECT=""
@@ -36,7 +38,7 @@ PROXY_PROJECT=""
 COMPOSE_COMMAND=""
 DNS_ADDRESS=""
 STATUS_FAULT_MARKER="/data/.dnsmasq-webui-browser-status-fault"
-APP_PATH_BASE="/dns"
+APP_PATH_BASE=""
 APPLY_FAILURE_COMMAND=""
 RETRY_FAULT_COMMAND=""
 PROXY_URL=""
@@ -82,22 +84,6 @@ safe_mount() {
   esac
 }
 
-remove_disposable_mount() {
-  safe_mount "$1"
-  # The application runs as an unprivileged container user, so some fixture files can be
-  # unreadable or undeletable by the invoking host user. Remove only the validated disposable
-  # mount contents through a short-lived container, then remove its now-empty parent directory.
-  docker run --rm -v "$1:/target" alpine:3.20 sh -c \
-    'find /target -mindepth 1 -depth -delete' >/dev/null 2>&1 || {
-      printf '%s\n' "Browser acceptance tests: could not remove disposable mount $1" >&2
-      return 1
-    }
-  rmdir "$1" >/dev/null 2>&1 || {
-    printf '%s\n' "Browser acceptance tests: could not remove empty disposable mount $1" >&2
-    return 1
-  }
-}
-
 capture_harness_artifacts() {
   [ -n "$BROWSER_PROJECT" ] || return 0
   [ -f "$BROWSER_COMPOSE" ] || return 0
@@ -114,6 +100,7 @@ capture_harness_artifacts() {
 }
 
 cleanup() {
+  cleanup_status=$?
   capture_harness_artifacts
 
   if [ "$KEEP" = true ]; then
@@ -125,17 +112,16 @@ cleanup() {
 
   if [ -n "$PROXY_PROJECT" ]; then
     DNSMASQ_WEBUI_BROWSER_NETWORK="$BROWSER_NETWORK" \
-      docker compose -p "$PROXY_PROJECT" -f "$PROXY_COMPOSE" down --remove-orphans >/dev/null 2>&1 || true
+      docker compose -p "$PROXY_PROJECT" -f "$PROXY_COMPOSE" down --remove-orphans --rmi local >/dev/null 2>&1 || cleanup_status=1
   fi
-  if [ -n "$BROWSER_PROJECT" ] && [ -f "$BROWSER_COMPOSE" ]; then
-    docker compose -p "$BROWSER_PROJECT" -f "$BROWSER_COMPOSE" down --remove-orphans >/dev/null 2>&1 || true
+  if [ -n "$BROWSER_MOUNT" ] && [ -n "$BROWSER_PROJECT" ]; then
+    "$SCRIPT_DIR/cleanup-test-harness.sh" "$BROWSER_MOUNT" "$BROWSER_PROJECT" > "$ARTIFACT_ROOT/cleanup.log" 2>&1 || {
+      printf '%s\n' "Browser acceptance tests: cleanup failed; see $ARTIFACT_ROOT/cleanup.log" >&2
+      cleanup_status=1
+    }
   fi
-  if [ -n "$BROWSER_NETWORK" ]; then
-    docker network rm "$BROWSER_NETWORK" >/dev/null 2>&1 || true
-  fi
-  if [ -n "$BROWSER_MOUNT" ]; then
-    remove_disposable_mount "$BROWSER_MOUNT" || true
-  fi
+  trap - EXIT INT TERM
+  exit "$cleanup_status"
 }
 
 wait_for_proxy() {
@@ -204,6 +190,7 @@ configure_controls() {
   EXTERNAL_EDIT_COMMAND="$COMPOSE_COMMAND exec -T app sh -c 'printf \"%s\\n\" \"192.0.2.250 browser-external-conflict.test\" >> /data/zz-dnsmasq-webui.hosts'"
   LOG_COMMAND="$COMPOSE_COMMAND logs --no-color"
   APPLY_FAILURE_COMMAND="$(shell_quote "$BROWSER_APPLY_FAILURE") --project $(shell_quote "$BROWSER_PROJECT") --compose $(shell_quote "$BROWSER_COMPOSE")"
+  MANUAL_RESTORE_COMMAND="$(shell_quote "$BROWSER_MANUAL_RESTORE") $(shell_quote "$BROWSER_PROJECT") $(shell_quote "$BROWSER_COMPOSE") {action} {name} {address}"
 }
 
 run_suite() {
@@ -216,25 +203,26 @@ run_suite() {
   mode_artifacts="$ARTIFACT_ROOT/$mode"
   mkdir -p "$mode_artifacts"
 
-  if [ "$mode" = direct ]; then
-    # Retry is deliberately injected through the authenticated proxy, and path-base assertions
-    # belong to that public /dns route. The direct run covers every workflow that has no proxy
-    # prerequisite without relying on runtime dynamic skips.
-    DNSMASQ_WEBUI_BROWSER_ENABLED=true \
-    DNSMASQ_WEBUI_BROWSER_ISOLATED_TARGET=true \
-    DNSMASQ_WEBUI_BROWSER_URL="$target_url" \
-    DNSMASQ_WEBUI_BROWSER_ARTIFACTS="$mode_artifacts/browser" \
-    DNSMASQ_WEBUI_BROWSER_DNS_COMMAND="$DNS_VERIFY_COMMAND" \
-    DNSMASQ_WEBUI_BROWSER_DNS_ABSENT_COMMAND="$DNS_ABSENT_COMMAND" \
-    DNSMASQ_WEBUI_BROWSER_CONFIG_APPLY_COMMAND="$CONFIG_APPLY_COMMAND" \
-    DNSMASQ_WEBUI_BROWSER_EXTERNAL_EDIT_COMMAND="$EXTERNAL_EDIT_COMMAND" \
-    DNSMASQ_WEBUI_BROWSER_APPLY_FAILURE_COMMAND="$APPLY_FAILURE_COMMAND" \
-    DNSMASQ_WEBUI_BROWSER_LOG_COMMAND="$LOG_COMMAND" \
-    dotnet test "$BROWSER_PROJECT_FILE" -c Release --no-build --no-restore \
-      --filter 'FullyQualifiedName!~Loading_failure_exposes_retry_and_recovery&FullyQualifiedName!~Advanced_record_selector_and_proxy_path_base_use_accessible_routes' \
-      --logger "trx;LogFileName=browser-$mode.trx" --results-directory "$mode_artifacts"
-    return
+  suite_filter=""
+  case "$mode" in
+    direct)
+      # These two scenarios require the prefixed proxy/fault fixture.
+      suite_filter='FullyQualifiedName!~Loading_failure_exposes_retry_and_recovery&FullyQualifiedName!~Proxy_path_base_preserves_assets_and_navigation'
+      ;;
+    proxy-root)
+      suite_filter='FullyQualifiedName~Settings_and_both_live_log_panels_and_downloads_work_through_the_public_URL'
+      ;;
+  esac
+  if [ -n "$TEST_FILTER" ]; then
+    if [ -n "$suite_filter" ]; then
+      suite_filter="($suite_filter)&($TEST_FILTER)"
+    else
+      suite_filter="$TEST_FILTER"
+    fi
   fi
+  set -- "$BROWSER_PROJECT_FILE" -c Release --no-build --no-restore \
+    --logger "trx;LogFileName=browser-$mode.trx" --results-directory "$mode_artifacts"
+  if [ -n "$suite_filter" ]; then set -- "$@" --filter "$suite_filter"; fi
 
   DNSMASQ_WEBUI_BROWSER_ENABLED=true \
   DNSMASQ_WEBUI_BROWSER_ISOLATED_TARGET=true \
@@ -245,13 +233,13 @@ run_suite() {
   DNSMASQ_WEBUI_BROWSER_CONFIG_APPLY_COMMAND="$CONFIG_APPLY_COMMAND" \
   DNSMASQ_WEBUI_BROWSER_EXTERNAL_EDIT_COMMAND="$EXTERNAL_EDIT_COMMAND" \
   DNSMASQ_WEBUI_BROWSER_APPLY_FAILURE_COMMAND="$APPLY_FAILURE_COMMAND" \
+  DNSMASQ_WEBUI_BROWSER_MANUAL_RESTORE_COMMAND="$MANUAL_RESTORE_COMMAND" \
   DNSMASQ_WEBUI_BROWSER_LOG_COMMAND="$LOG_COMMAND" \
   DNSMASQ_WEBUI_BROWSER_FAULT_COMMAND="$fault_command" \
   DNSMASQ_WEBUI_BROWSER_EXPECTED_PATH_BASE="$expected_path_base" \
   DNSMASQ_WEBUI_BROWSER_HTTP_USERNAME="$http_username" \
   DNSMASQ_WEBUI_BROWSER_HTTP_PASSWORD="$http_password" \
-  dotnet test "$BROWSER_PROJECT_FILE" -c Release --no-build --no-restore \
-    --logger "trx;LogFileName=browser-$mode.trx" --results-directory "$mode_artifacts"
+  dotnet test "$@"
 }
 
 start_proxy() {
@@ -262,8 +250,22 @@ start_proxy() {
   proxy_port=$(DNSMASQ_WEBUI_BROWSER_NETWORK="$BROWSER_NETWORK" \
     docker compose -p "$PROXY_PROJECT" -f "$PROXY_COMPOSE" port browser-proxy 8080)
   [ -n "$proxy_port" ] || fail "could not discover the proxy fixture port"
-  PROXY_URL="http://$proxy_port/dns"
-  wait_for_proxy "$PROXY_URL" || fail "authenticated proxy did not become ready at $PROXY_URL"
+  PROXY_ROOT_URL="http://$proxy_port"
+  PROXY_URL="$PROXY_ROOT_URL/dns"
+  wait_for_proxy "$PROXY_ROOT_URL" || fail "authenticated proxy did not become ready at $PROXY_ROOT_URL"
+  for protected_url in "$PROXY_ROOT_URL/healthz/ready" "$PROXY_URL/healthz/ready"; do
+    status=$(curl --silent --output /dev/null --write-out '%{http_code}' "$protected_url")
+    [ "$status" = 401 ] || fail "proxy did not require authentication at $protected_url (HTTP $status)"
+  done
+}
+
+enable_path_base() {
+  # Recreate only the disposable app after root-route acceptance. Its static network address
+  # and all saved fixture state remain intact for the authenticated /dns pass.
+  jq '.services.app.environment.Application__PathBase = "/dns"' "$BROWSER_COMPOSE" > "$BROWSER_COMPOSE.next"
+  mv "$BROWSER_COMPOSE.next" "$BROWSER_COMPOSE"
+  docker compose -p "$BROWSER_PROJECT" -f "$BROWSER_COMPOSE" up -d --no-deps app
+  wait_for_proxy "$PROXY_URL" || fail "prefixed app did not become ready at $PROXY_URL"
 }
 
 while [ $# -gt 0 ]; do
@@ -319,6 +321,10 @@ require_command sed
 
 mkdir -p "$ARTIFACT_ROOT"
 trap cleanup EXIT INT TERM
+if command -v git >/dev/null 2>&1 && git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git -C "$REPO_ROOT" rev-parse HEAD > "$ARTIFACT_ROOT/source-revision.txt"
+  git -C "$REPO_ROOT" status --short > "$ARTIFACT_ROOT/source-working-tree.txt"
+fi
 
 SMOKE_LOG="$ARTIFACT_ROOT/harness-smoke.log"
 smoke_exit=0
@@ -333,9 +339,7 @@ extract_harness_details "$SMOKE_LOG"
 
 APP_PORT=$(docker compose -p "$BROWSER_PROJECT" -f "$BROWSER_COMPOSE" port app 8080)
 [ -n "$APP_PORT" ] || fail "could not discover the isolated application port"
-# The isolated app is deliberately configured with a path base so the same instance can be
-# exercised through the authenticated /dns proxy below. Reach the direct instance through that
-# base as well; loading its bare root would emit /dns asset URLs from the wrong document path.
+# First exercise the actual root route, then reconfigure this disposable app for /dns.
 APP_URL="http://$APP_PORT$APP_PATH_BASE"
 
 prepare_browser
@@ -344,6 +348,8 @@ configure_controls
 result=0
 run_suite direct "$APP_URL" "" "" "" "" || result=1
 start_proxy
+run_suite proxy-root "$PROXY_ROOT_URL" "" "browser" "browser-password" "" || result=1
+enable_path_base
 RETRY_FAULT_COMMAND="$(shell_quote "$BROWSER_RETRY_FAULT") --app-project $(shell_quote "$BROWSER_PROJECT") --app-compose $(shell_quote "$BROWSER_COMPOSE") --proxy-project $(shell_quote "$PROXY_PROJECT") --proxy-compose $(shell_quote "$PROXY_COMPOSE") --marker $(shell_quote "$STATUS_FAULT_MARKER")"
 run_suite proxy "$PROXY_URL" "/dns" "browser" "browser-password" "$RETRY_FAULT_COMMAND" || result=1
 

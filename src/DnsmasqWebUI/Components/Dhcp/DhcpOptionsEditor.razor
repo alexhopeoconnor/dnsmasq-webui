@@ -12,7 +12,7 @@
         <div class="row g-2 align-items-end mb-3">
             <div class="col-md-3">
                 <label class="form-label small mb-0">Preset</label>
-                <select class="form-select form-select-sm" @bind="_presetKey">
+                <select class="form-select form-select-sm" @bind="_presetKey" @bind:after="UpdateDirtyFromInputs">
                     @foreach (var preset in DhcpOptionPresets.All)
                     {
                         <option value="@preset.Key">@preset.Label</option>
@@ -36,6 +36,10 @@
             <input class="form-control font-monospace" placeholder="option:router,192.168.1.1" @bind="_customRaw" @bind:event="oninput" @bind:after="UpdateDirtyFromInputs" />
             <button type="button" class="btn btn-outline-primary" @onclick="AppendCustom">Append</button>
         </div>
+        @if (_dirty)
+        {
+            <button type="button" class="btn btn-sm btn-outline-secondary mb-3" @onclick="ResetInputs">Reset option inputs</button>
+        }
     </LocalUnsavedInputBoundary>
     <ul class="list-group">
         @foreach (var occurrence in CurrentOccurrences)
@@ -143,13 +147,19 @@
     {
         _dirty = !string.IsNullOrWhiteSpace(_prefix)
             || !string.IsNullOrWhiteSpace(_customRaw)
+            || !string.Equals(_presetKey, "router", StringComparison.Ordinal)
             || !string.Equals(_values, "192.168.1.1", StringComparison.Ordinal);
+        if (!_dirty)
+            _resetKey++;
     }
 
-    private void ClearDirty()
+    private void ResetInputs()
     {
-        _dirty = false;
-        _resetKey++;
+        _presetKey = "router";
+        _prefix = "";
+        _values = "192.168.1.1";
+        _customRaw = "";
+        UpdateDirtyFromInputs();
     }
 
     private void AppendFromPreset()
@@ -169,7 +179,10 @@
         };
         PageEditor.AppendMultiValue(Status, CurrentField, draft.ToRaw());
         PageEditor.Activate(CurrentField);
-        ClearDirty();
+        _presetKey = "router";
+        _prefix = "";
+        _values = "192.168.1.1";
+        UpdateDirtyFromInputs();
     }
 
     private void AppendCustom()
@@ -180,7 +193,7 @@
         PageEditor.AppendMultiValue(Status, CurrentField, _customRaw.Trim());
         PageEditor.Activate(CurrentField);
         _customRaw = "";
-        ClearDirty();
+        UpdateDirtyFromInputs();
     }
 
     private void Remove(ProjectedMultiValueOccurrence occurrence)

@@ -45,6 +45,8 @@ This uses a separate Compose project and a fresh temporary mount, so it does not
 
 `--app-umask 0077` applies the restrictive umask to the container application process, not merely to the invoking shell. Pair it with `--fresh-managed-hosts` to prove startup creates a daemon-readable `0644` managed Hosts file. The harness accepts mounts only inside this checkout, `/tmp`, or `/var/tmp`; it never operates on the ordinary mount from an isolated test.
 
+For temporary interactive testing, run `./scripts/smoke-test-harness.sh --dnsmasq-version 2.93 --keep`. It prints the UI's loopback URL and an exact `scripts/cleanup-test-harness.sh MOUNT PROJECT` command. Use that command to remove its containers, external bridge, image tag and private temporary files; shared image layers/build cache remain. Do not run the ordinary harness's `--tidy` to clean up an isolated project.
+
 ### Browser acceptance
 
 ```bash
@@ -67,7 +69,7 @@ Runs `docker compose -f docker-compose.test.yml down` (stops and removes contain
 ./scripts/prepare-test-mount.sh --tidy
 ```
 
-Stops the harness and deletes the contents of `testdata-mount/` so the next run starts from a clean sync of `testdata/`.
+Stops the harness and deletes the contents of `testdata-mount/` so the next run starts from a clean sync of `testdata/`. Permission failures are reported; do not treat an incomplete cleanup as a clean mount.
 
 ### Custom paths
 
@@ -101,7 +103,7 @@ Build only: `dotnet build`. Verify checked-in dependency locks with `dotnet rest
 
 Delivery regressions: `./scripts/test-shell.sh` (temporary files and mocked service commands only).
 
-CI includes pinned 2.91/2.93, explicit DNSSEC/nftset capabilities, and distro minimum-version enforcement. A manual workflow run additionally resolves latest upstream. The release job verifies all four packaged runtime architectures through the side-effect-free `--version` command before attaching archives.
+CI includes pinned 2.91/2.93, explicit DNSSEC/nftset capabilities, and distro minimum-version enforcement. A manual workflow run additionally resolves latest upstream. Branch, PR and release workflows share package checks for all four release RIDs, including pinned framework versions and the side-effect-free `--version` command on matching native Docker hosts. Release publication waits for those checks.
 
 ## Test data
 

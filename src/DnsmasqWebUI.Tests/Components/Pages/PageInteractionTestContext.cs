@@ -107,10 +107,12 @@ internal sealed class PageInteractionTestContext : BunitContext
     {
         public DnsmasqServiceStatus Status { get; set; } = EmptyStatus();
         public Exception? Failure { get; set; }
+        public Func<CancellationToken, Task<DnsmasqServiceStatus>>? Handler { get; set; }
         public int Calls { get; private set; }
         public Task<DnsmasqServiceStatus> GetStatusAsync(CancellationToken ct = default)
         {
             Calls++;
+            if (Handler is not null) return Handler(ct);
             return Failure is null ? Task.FromResult(Status) : Task.FromException<DnsmasqServiceStatus>(Failure);
         }
     }

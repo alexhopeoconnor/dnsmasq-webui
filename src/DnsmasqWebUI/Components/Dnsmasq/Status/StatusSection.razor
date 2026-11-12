@@ -1,5 +1,16 @@
 @namespace DnsmasqWebUI.Components.Dnsmasq.Status
 @* Service status — output of StatusShowCommand; only this component re-renders on its timer *@
+@if (_loadError != null)
+{
+    <div class="alert @(_status == null ? "alert-danger" : "alert-warning")" role="@(_status == null ? "alert" : "status")">
+        @_loadError
+        <button type="button" class="btn btn-sm btn-outline-secondary ms-2" @onclick="RefreshAsync" disabled="@_refreshing">Retry</button>
+    </div>
+}
+else if (_status == null && _refreshing)
+{
+    <p role="status">Loading service status…</p>
+}
 @if (_status != null && _status.StatusShowConfigured)
 {
     <p class="mb-1 mt-3 d-flex align-items-center justify-content-between flex-wrap gap-1">

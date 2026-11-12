@@ -176,6 +176,15 @@ public abstract class BrowserScenarioTest : IAsyncLifetime
             await RunCommandAsync(Settings.ConfigApplyCommand);
     }
 
+    protected Task ControlManualRestoreFixtureAsync(string action, string name, string address)
+    {
+        var command = Settings.ManualRestoreFixtureCommand;
+        if (string.IsNullOrWhiteSpace(command))
+            throw new InvalidOperationException("Manual restore acceptance requires DNSMASQ_WEBUI_BROWSER_MANUAL_RESTORE_COMMAND.");
+        return RunCommandAsync(Interpolate(command, name, address)
+            .Replace("{action}", ShellQuote(action), StringComparison.Ordinal));
+    }
+
     protected void RequireExpectedPathBase()
     {
         if (Settings.ExpectedPathBase == null)

@@ -5,6 +5,12 @@ namespace DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Apply;
 public sealed class DnsmasqOperationCoordinator : IDnsmasqOperationCoordinator, IDisposable
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private string? _blockedReason;
+
+    public string? BlockedReason => Volatile.Read(ref _blockedReason);
+
+    public void BlockFurtherOperations(string reason) =>
+        Interlocked.CompareExchange(ref _blockedReason, reason, null);
 
     public async Task<T> ExecuteAsync<T>(Func<CancellationToken, Task<T>> operation, CancellationToken ct = default)
     {
@@ -12,6 +18,8 @@ public sealed class DnsmasqOperationCoordinator : IDnsmasqOperationCoordinator, 
         await _gate.WaitAsync(ct);
         try
         {
+            if (BlockedReason is { } reason)
+                throw new DnsmasqOperationsBlockedException(reason);
             return await operation(ct);
         }
         finally

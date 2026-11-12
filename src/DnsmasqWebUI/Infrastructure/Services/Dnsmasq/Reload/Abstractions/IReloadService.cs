@@ -33,4 +33,13 @@ public interface IReloadService : IApplicationScopedService
 /// <param name="ExitCode">Process exit code; -1 when failed to start or timed out.</param>
 /// <param name="StdOut">Standard output from the command.</param>
 /// <param name="StdErr">Standard error from the command.</param>
-public record ReloadResult(bool Success, int ExitCode, string? StdOut, string? StdErr);
+public record ReloadResult(bool Success, int ExitCode, string? StdOut, string? StdErr)
+{
+    public bool CleanupCompleted { get; init; } = true;
+    public bool TimedOut { get; init; }
+    public bool Cancelled { get; init; }
+
+    // A service manager may have accepted work before its local client was terminated.
+    // Neither timeout nor cancellation establishes a safe boundary for another apply.
+    public bool CanRetrySafely => CleanupCompleted && !TimedOut && !Cancelled;
+}

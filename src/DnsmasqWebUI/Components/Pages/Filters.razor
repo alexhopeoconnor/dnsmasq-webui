@@ -327,7 +327,9 @@ else if (_status != null)
     private DnsmasqServiceStatus? _status;
     private bool _loading;
     private string? _loadError;
-    private readonly CancellationTokenSource _loadCts = new();
+    private readonly CancellationTokenSource _disposeCts = new();
+    private CancellationTokenSource? _activeLoadCts;
+    private bool _disposed;
     private IReadOnlyList<FilterPolicyGroup> _groups = [];
     private FilterSourceFileFilterBuilder _sourceFilterBuilder = new([], null);
     private IJSObjectReference? _filtersTableScrollCueModule;
@@ -938,9 +940,11 @@ else if (_status != null)
 
     public async ValueTask DisposeAsync()
     {
+        _disposed = true;
         Session.Changed -= OnSessionChanged;
-        _loadCts.Cancel();
-        _loadCts.Dispose();
+        _activeLoadCts?.Cancel();
+        _disposeCts.Cancel();
+        _disposeCts.Dispose();
         await CleanupFiltersTableScrollCueAsync();
     }
 
@@ -965,26 +969,42 @@ else if (_status != null)
 
     private async Task LoadAsync()
     {
-        if (_loading || _loadCts.IsCancellationRequested) return;
+        if (_disposed) return;
+        var request = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        var previous = Interlocked.Exchange(ref _activeLoadCts, request);
+        previous?.Cancel();
         _loading = true;
         _loadError = null;
         try
         {
-            _status = await StatusClient.GetStatusAsync(_loadCts.Token);
+            var next = await StatusClient.GetStatusAsync(request.Token);
+            if (!IsCurrentLoad(request)) return;
+            _status = next;
             RebuildGroups();
             RebuildSourceBuilder();
         }
-        catch (OperationCanceledException) when (_loadCts.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            Logger.LogError(ex, "Loading resolver policy failed");
-            _loadError = "Could not load resolver policy. Try again.";
+            if (IsCurrentLoad(request))
+            {
+                Logger.LogError(ex, "Loading resolver policy failed");
+                _loadError = "Could not load resolver policy. Try again.";
+            }
         }
         finally
         {
-            _loading = false;
-            if (!_loadCts.IsCancellationRequested)
-                await InvokeAsync(StateHasChanged);
+            if (ReferenceEquals(_activeLoadCts, request))
+            {
+                _activeLoadCts = null;
+                _loading = false;
+                if (!_disposed)
+                    await InvokeAsync(StateHasChanged);
+            }
+            request.Dispose();
         }
     }
+
+    private bool IsCurrentLoad(CancellationTokenSource request) =>
+        !_disposed && !request.IsCancellationRequested && ReferenceEquals(_activeLoadCts, request);
 }

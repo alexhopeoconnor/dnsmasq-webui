@@ -52,6 +52,7 @@ INSTALL_COMPLETE=false
 SERVICE_EXISTS=false
 SERVICE_WAS_ACTIVE=false
 SERVICE_STOPPED=false
+STARTUP_TOKEN=""
 trap cleanup_install 0
 trap 'exit 1' HUP INT TERM
 
@@ -391,6 +392,13 @@ activate_install_stage() {
     SERVICE_STOPPED=true
   fi
   # Copy settings after stopping the UI so a late runtime override is preserved.
+  # Keep the new release's defaults for comparison before carrying local files
+  # forward. A separate directory is never loaded as application configuration.
+  mkdir -p "$STAGE_DIR/bundled-defaults"
+  for settings in "$STAGE_DIR"/appsettings*.json; do
+    [ -f "$settings" ] || continue
+    cp -p "$settings" "$STAGE_DIR/bundled-defaults/"
+  done
   if [ -d "$INSTALL_DIR" ]; then
     for settings in "$INSTALL_DIR"/appsettings*.json "$INSTALL_DIR"/dnsmasq-webui.env; do
       [ -e "$settings" ] || continue
@@ -441,11 +449,67 @@ link_install_command() {
 
 }
 
+# The application acknowledges this one-time request only after its hosted
+# startup completes. Checking systemd's active state alone is insufficient for
+# Type=exec units: the executable may still be initializing (or about to fail).
+prepare_startup_probe() {
+  startup_timeout=${DNSMASQ_INSTALL_STARTUP_TIMEOUT_SECONDS:-30}
+  case "$startup_timeout" in
+    ''|*[!0-9]*) echo "Error: DNSMASQ_INSTALL_STARTUP_TIMEOUT_SECONDS must be a positive integer." >&2; return 1 ;;
+  esac
+  [ "$startup_timeout" -gt 0 ] || return 1
+  startup_probe_dir="$INSTALL_DIR/.dnsmasq-webui-startup"
+  [ ! -e "$startup_probe_dir" ] && [ ! -L "$startup_probe_dir" ] || {
+    echo "Error: candidate already contains an installer startup probe." >&2; return 1;
+  }
+  mkdir -m 700 "$startup_probe_dir"
+  startup_request=$(mktemp "$startup_probe_dir/token.XXXXXX")
+  STARTUP_TOKEN=$(basename "$startup_request")
+  printf '%s\n' "$STARTUP_TOKEN" > "$startup_request"
+  chmod 600 "$startup_request"
+  mv -f "$startup_request" "$startup_probe_dir/token"
+  # Existing customized units may run as a dedicated account. The application
+  # needs access only to this private probe directory, not write access to its
+  # installed executable directory.
+  startup_user=$(systemctl_for_install show dnsmasq-webui.service -p User --value)
+  startup_group=$(systemctl_for_install show dnsmasq-webui.service -p Group --value)
+  if [ -z "$startup_user" ]; then startup_user=$(id -u); fi
+  if [ -z "$startup_group" ]; then startup_group=$(id -g "$startup_user"); fi
+  chown "$startup_user:$startup_group" "$startup_probe_dir" "$startup_probe_dir/token"
+}
+
+wait_for_install_startup() {
+  startup_elapsed=0
+  while [ "$startup_elapsed" -lt "$startup_timeout" ]; do
+    if ! systemctl_for_install is-active --quiet dnsmasq-webui.service; then
+      echo "Error: candidate UI service exited before startup completed." >&2
+      return 1
+    fi
+    startup_pid=$(systemctl_for_install show dnsmasq-webui.service -p MainPID --value)
+    case "$startup_pid" in
+      ''|0|*[!0-9]*) ;;
+      *)
+        if [ -f "$startup_probe_dir/ready" ] &&
+           [ "$(cat "$startup_probe_dir/ready")" = "$STARTUP_TOKEN $startup_pid" ]; then
+          rm -rf "$startup_probe_dir"
+          STARTUP_TOKEN=""
+          return 0
+        fi
+        ;;
+    esac
+    sleep 1
+    startup_elapsed=$((startup_elapsed + 1))
+  done
+  echo "Error: candidate UI service did not confirm startup within ${startup_timeout}s." >&2
+  return 1
+}
+
 finish_install() {
   if [ "$SERVICE_WAS_ACTIVE" = true ]; then
+    prepare_startup_probe
     SERVICE_RESTART_ATTEMPTED=true
     systemctl_for_install start dnsmasq-webui.service
-    systemctl_for_install is-active --quiet dnsmasq-webui.service
+    wait_for_install_startup
     SERVICE_STOPPED=false
   fi
   INSTALL_COMPLETE=true
@@ -469,6 +533,7 @@ cleanup_install() {
       systemctl_for_install daemon-reload
     fi
     if [ "$INSTALL_ACTIVATED" = true ]; then
+      rm -rf "$INSTALL_DIR/.dnsmasq-webui-startup"
       # Keep the failed candidate for diagnosis instead of deleting user files.
       failed_dir=$(mktemp -d "$(dirname "$INSTALL_DIR")/.dnsmasq-webui-failed.XXXXXX")
       mv "$INSTALL_DIR" "$failed_dir/candidate"

@@ -2,6 +2,11 @@
 set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 TEST_DIR=$(mktemp -d)
+TEST_SHELL_BIN=${TEST_SHELL_BIN:-${TEST_SHELL:-sh}}
+TEST_SHELL_ARG=${TEST_SHELL_ARG:-}
+run_test_shell() {
+  if [ -n "$TEST_SHELL_ARG" ]; then "$TEST_SHELL_BIN" "$TEST_SHELL_ARG" "$@"; else "$TEST_SHELL_BIN" "$@"; fi
+}
 trap 'rm -rf "$TEST_DIR"' 0
 trap 'exit 1' HUP INT TERM
 mkdir "$TEST_DIR/bin" "$TEST_DIR/source" "$TEST_DIR/mount"
@@ -21,19 +26,32 @@ HARNESS_CALLS="$TEST_DIR/calls"
 export HARNESS_CALLS
 PATH="$TEST_DIR/bin:$PATH"
 export PATH
-"$SCRIPT_DIR/prepare-test-mount.sh" --prepare-only --source "$TEST_DIR/source" --mount "$TEST_DIR/mount" --build
+run_test_shell "$SCRIPT_DIR/prepare-test-mount.sh" --prepare-only --source "$TEST_DIR/source" --mount "$TEST_DIR/mount" --build
 [ ! -e "$HARNESS_CALLS" ] || { cat "$HARNESS_CALLS" >&2; exit 1; }
 [ "$(cat "$TEST_DIR/mount/leases")" = 'real lease' ]
 [ "$(cat "$TEST_DIR/mount/zz-dnsmasq-webui.conf")" = managed ]
 [ "$(cat "$TEST_DIR/mount/sample.conf")" = fixture ]
-"$SCRIPT_DIR/prepare-test-mount.sh" --prepare-only --source "$TEST_DIR/source" --mount "$TEST_DIR/mount" --dnsmasq-version 2.91
+run_test_shell "$SCRIPT_DIR/prepare-test-mount.sh" --prepare-only --source "$TEST_DIR/source" --mount "$TEST_DIR/mount" --dnsmasq-version 2.91
 [ ! -e "$HARNESS_CALLS" ] || { cat "$HARNESS_CALLS" >&2; exit 1; }
-if "$SCRIPT_DIR/prepare-test-mount.sh" --prepare-only --source "$TEST_DIR/source" --mount / --clear >/dev/null 2>&1; then
+if run_test_shell "$SCRIPT_DIR/prepare-test-mount.sh" --prepare-only --source "$TEST_DIR/source" --mount / --clear >/dev/null 2>&1; then
   echo "expected root mount rejection" >&2
   exit 1
 fi
-if "$SCRIPT_DIR/prepare-test-mount.sh" --prepare-only --source "$TEST_DIR/source" --mount "$TEST_DIR/source/child" --clear >/dev/null 2>&1; then
+if run_test_shell "$SCRIPT_DIR/prepare-test-mount.sh" --prepare-only --source "$TEST_DIR/source" --mount "$TEST_DIR/source/child" --clear >/dev/null 2>&1; then
   echo "expected source-descendant mount rejection" >&2
   exit 1
 fi
+cat > "$TEST_DIR/bin/find" <<'MOCK'
+#!/bin/sh
+echo 'simulated permission denial' >&2
+exit 43
+MOCK
+chmod +x "$TEST_DIR/bin/find"
+for action in --clear --reset-managed; do
+  if run_test_shell "$SCRIPT_DIR/prepare-test-mount.sh" --prepare-only --source "$TEST_DIR/source" --mount "$TEST_DIR/mount" "$action" > "$TEST_DIR/failure.log" 2>&1; then
+    echo "expected cleanup failure for $action" >&2; exit 1
+  fi
+  [ -f "$TEST_DIR/mount/zz-dnsmasq-webui.conf" ]
+  [ ! -e "$HARNESS_CALLS" ] || { cat "$HARNESS_CALLS" >&2; exit 1; }
+done
 printf 'prepare-only checks passed\n'

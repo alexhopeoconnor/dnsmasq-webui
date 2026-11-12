@@ -131,6 +131,7 @@ public class EnsureManagedConfigHostedService : IApplicationHostedService
         managedHostsCreated = !snapshots[2].Existed;
 
         var mutated = false;
+        var applyCanRetrySafely = true;
         try
         {
             if (mainConfigChanged)
@@ -169,7 +170,10 @@ public class EnsureManagedConfigHostedService : IApplicationHostedService
                         $"Managed overlay failed validation (exit {validation.ExitCode}): {validation.StdErr}");
             }
 
+            // Until apply returns a definite completion result, a recovery restart could overlap it.
+            applyCanRetrySafely = false;
             var restart = await RestartRawAsync(rawApply, legacyReload, ct);
+            applyCanRetrySafely = restart.CanRetrySafely;
             if (!restart.Success)
             {
                 var detail = string.Join(Environment.NewLine, new[] { restart.StdOut, restart.StdErr }
@@ -187,12 +191,12 @@ public class EnsureManagedConfigHostedService : IApplicationHostedService
             configSetCache.Invalidate();
 
             ReloadResult? rollbackRestart = null;
-            if (rollback.Success)
+            if (rollback.Success && applyCanRetrySafely)
                 rollbackRestart = await RestartForRecoveryAsync(rawApply, legacyReload);
             var recoveryDetail = !rollback.Success
                 ? $"File recovery failed: {rollback.Error}"
-                : rollbackRestart is { Success: false }
-                    ? $"Files were recovered, but dnsmasq could not be restarted: {rollbackRestart.StdErr}"
+                : rollbackRestart is not { Success: true }
+                    ? $"Files were recovered, but the daemon state requires manual recovery: {rollbackRestart?.StdErr ?? "Apply completion could not be confirmed; recovery restart was not attempted."}"
                     : "The startup files and prior daemon state were recovered.";
 
             throw new InvalidOperationException(
@@ -201,24 +205,8 @@ public class EnsureManagedConfigHostedService : IApplicationHostedService
         }
     }
 
-    private async Task<(bool Success, string? Error)> RestoreSnapshotsAsync(IEnumerable<FileSnapshot> snapshots)
-    {
-        using var recovery = new CancellationTokenSource(_options.RecoveryTimeout);
-        var errors = new List<string>();
-        foreach (var snapshot in snapshots)
-        {
-            try
-            {
-                await AtomicFileWriter.RestoreSnapshotAsync(snapshot, recovery.Token);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogCritical(ex, "Could not restore startup target {Path}", snapshot.Path);
-                errors.Add($"{snapshot.Path}: {ex.Message}");
-            }
-        }
-        return errors.Count == 0 ? (true, null) : (false, string.Join("; ", errors));
-    }
+    private Task<(bool Success, string? Error)> RestoreSnapshotsAsync(IEnumerable<FileSnapshot> snapshots) =>
+        FileRecovery.RestoreAllAsync(snapshots, _options.RecoveryTimeout, _logger);
 
     private async Task<ReloadResult> RestartForRecoveryAsync(
         IDnsmasqApplyCommandExecutor? rawApply,

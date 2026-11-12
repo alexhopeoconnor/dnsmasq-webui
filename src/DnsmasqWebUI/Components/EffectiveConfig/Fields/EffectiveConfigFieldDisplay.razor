@@ -7,6 +7,9 @@
 @using DnsmasqWebUI.Infrastructure.Services.UI.Notifications.Abstractions
 @inject IEffectiveConfigRenderFragmentRegistry RenderFragmentRegistry
 @inject INotificationService NotificationService
+@using DnsmasqWebUI.Infrastructure.Services.UI.UnsavedWork.Abstractions
+@inject IUnsavedWorkRegistry UnsavedWork
+@implements IDisposable
 
 @* Custom fragment renders only the value; we keep the row shell (label + value slot + badge) here for consistency. Pending value shown until save. *@
 @if (_customFragment is { } fragment)
@@ -133,6 +136,11 @@ else
     private ExitAction _exitAction = ExitAction.None;
 
     private EffectiveConfigMultiDisplayContext? _multiContext;
+    private ILocalUnsavedWorkRegistration? _localUnsavedWork;
+
+    protected override void OnInitialized() => _localUnsavedWork = UnsavedWork.RegisterLocalEditor();
+
+    public void Dispose() => _localUnsavedWork?.Dispose();
 
     protected override void OnParametersSet()
     {
@@ -164,6 +172,7 @@ else
             _valueAtActivation = pending != null ? pending.OldValue : descriptorValue;
             _hasDraftValue = false;
             _draftValue = null;
+            _localUnsavedWork?.SetDirty(false);
         }
         if (_wasActive && !IsActive && _exitAction == ExitAction.None)
             _ = InvokeAsync(CommitIfChangedAsync);
@@ -176,6 +185,7 @@ else
     {
         _draftValue = value;
         _hasDraftValue = true;
+        _localUnsavedWork?.SetDirty(true);
     }
 
     private async Task OnBlur(FocusEventArgs _)
@@ -196,6 +206,7 @@ else
             // than presenting a misleading "(not set)" preview.
             _draftValue = null;
             _hasDraftValue = false;
+            _localUnsavedWork?.SetDirty(false);
             if (_hasPendingChange && Ui?.RevertFieldAsync != null)
                 await Ui.RevertFieldAsync(Descriptor.SectionId, Descriptor.OptionName);
             return true;
@@ -204,6 +215,7 @@ else
         {
             _draftValue = null;
             _hasDraftValue = false;
+            _localUnsavedWork?.SetDirty(false);
             if (_hasPendingChange && Ui?.RevertFieldAsync != null)
                 await Ui.RevertFieldAsync(Descriptor.SectionId, Descriptor.OptionName);
             return true;
@@ -223,6 +235,7 @@ else
             await Ui.CommitFieldAsync(args);
         _draftValue = null;
         _hasDraftValue = false;
+        _localUnsavedWork?.SetDirty(false);
         return true;
     }
 
@@ -235,6 +248,7 @@ else
     {
         _draftValue = value;
         _hasDraftValue = true;
+        _localUnsavedWork?.SetDirty(true);
     }
 
     private async Task HandleDefaultBlur(string? value)
@@ -257,6 +271,7 @@ else
     {
         _draftValue = values.ToList();
         _hasDraftValue = true;
+        _localUnsavedWork?.SetDirty(true);
         if (Descriptor.IsMultiValue)
         {
             var pending = Session?.Draft.PendingChanges.OfType<PendingOptionChange>().FirstOrDefault(c =>
@@ -288,6 +303,7 @@ else
     {
         _draftValue = null;
         _hasDraftValue = false;
+        _localUnsavedWork?.SetDirty(false);
         _exitAction = ExitAction.Cancel;
         if (Ui != null)
             await Ui.DeactivateFieldAsync();
@@ -297,6 +313,7 @@ else
     {
         _draftValue = null;
         _hasDraftValue = false;
+        _localUnsavedWork?.SetDirty(false);
         Session?.Draft.RevertChange(Descriptor.SectionId, Descriptor.OptionName);
         _exitAction = ExitAction.Revert;
         if (Ui != null)

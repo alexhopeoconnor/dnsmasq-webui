@@ -55,25 +55,25 @@ fail() {
 }
 
 cleanup() {
+  cleanup_result=$?
+  trap - EXIT INT TERM
   if [ "$KEEP" = true ]; then
     if [ -n "$MOUNT_DIR" ]; then
       echo "Keeping harness project $PROJECT_NAME and mount $MOUNT_DIR"
+      [ -z "$URL" ] || printf 'Interactive UI: %s\n' "$URL"
+      printf 'Cleanup: %s/cleanup-test-harness.sh %s %s\n' "$SCRIPT_DIR" "$MOUNT_DIR" "$PROJECT_NAME"
     fi
-    return
+    exit "$cleanup_result"
   fi
-
-  if [ "$STARTED" = true ]; then
-    docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" down --remove-orphans >/dev/null 2>&1 || true
-  fi
-  if [ "$NETWORK_CREATED" = true ]; then
-    docker network rm "$NETWORK_NAME" >/dev/null 2>&1 || true
-  fi
-
   case "$MOUNT_DIR" in
     /tmp/dnsmasq-webui-smoke.*)
-      rm -rf "$MOUNT_DIR"
+      if ! "$SCRIPT_DIR/cleanup-test-harness.sh" "$MOUNT_DIR" "$PROJECT_NAME"; then
+        echo "Error: harness cleanup is incomplete; retained mount: $MOUNT_DIR" >&2
+        cleanup_result=1
+      fi
       ;;
   esac
+  exit "$cleanup_result"
 }
 
 require_command() {
@@ -188,7 +188,9 @@ fi
 docker info >/dev/null 2>&1 || fail "Docker daemon is not available"
 
 MOUNT_DIR="$(mktemp -d /tmp/dnsmasq-webui-smoke.XXXXXX)"
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if command -v rsync >/dev/null 2>&1; then
   rsync -a \

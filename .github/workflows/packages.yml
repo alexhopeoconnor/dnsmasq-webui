@@ -1,0 +1,99 @@
+name: Verify release packages
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Optional release version to embed and verify
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE_VERSION: ${{ inputs.version }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            runner: ubuntu-latest
+          - rid: linux-arm64
+            runner: ubuntu-24.04-arm
+          - rid: linux-musl-x64
+            runner: ubuntu-latest
+          - rid: linux-musl-arm64
+            runner: ubuntu-24.04-arm
+    # .NET does not support QEMU as a product-runtime validation environment. Arm64
+    # archives must be built and probed on a native Arm64 runner, not merely cross-built.
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Publish for ${{ matrix.rid }} (glibc in Docker)
+        if: matrix.rid == 'linux-x64' || matrix.rid == 'linux-arm64'
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/src" -w /src \
+            mcr.microsoft.com/dotnet/sdk:10.0.404 \
+            ./scripts/publish-self-contained.sh ${{ matrix.rid }} "$PACKAGE_VERSION"
+
+      - name: Setup .NET
+        if: matrix.rid == 'linux-musl-x64' || matrix.rid == 'linux-musl-arm64'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+
+      - name: Publish for ${{ matrix.rid }} (musl on host)
+        if: matrix.rid == 'linux-musl-x64' || matrix.rid == 'linux-musl-arm64'
+        run: ./scripts/publish-self-contained.sh ${{ matrix.rid }} "$PACKAGE_VERSION"
+
+      - name: Verify packaged runtime for ${{ matrix.rid }}
+        run: ./scripts/verify-publish.sh '${{ matrix.rid }}' 'src/DnsmasqWebUI/bin/Release/net10.0/${{ matrix.rid }}/publish' "$PACKAGE_VERSION"
+
+      - name: Zip publish output
+        run: |
+          PUBLISH_DIR="src/DnsmasqWebUI/bin/Release/net10.0/${{ matrix.rid }}/publish"
+          (cd "$PUBLISH_DIR" && zip -r "../../../../../../../dnsmasq-webui-${{ matrix.rid }}.zip" .)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dnsmasq-webui-${{ matrix.rid }}
+          path: dnsmasq-webui-${{ matrix.rid }}.zip
+          if-no-files-found: error
+
+  verify-artifacts:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            runner: ubuntu-latest
+          - rid: linux-arm64
+            runner: ubuntu-24.04-arm
+          - rid: linux-musl-x64
+            runner: ubuntu-latest
+          - rid: linux-musl-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download ${{ matrix.rid }} archive
+        uses: actions/download-artifact@v4
+        with:
+          name: dnsmasq-webui-${{ matrix.rid }}
+          path: artifacts/${{ matrix.rid }}
+      - name: Inspect archive and execute candidate runtime
+        run: |
+          archive="artifacts/${{ matrix.rid }}/dnsmasq-webui-${{ matrix.rid }}.zip"
+          unzip -tq "$archive"
+          mkdir -p "/tmp/dnsmasq-webui-${{ matrix.rid }}"
+          unzip -q "$archive" -d "/tmp/dnsmasq-webui-${{ matrix.rid }}"
+          ./scripts/verify-publish.sh '${{ matrix.rid }}' "/tmp/dnsmasq-webui-${{ matrix.rid }}" "$PACKAGE_VERSION"

@@ -5,6 +5,8 @@ using DnsmasqWebUI.Infrastructure.Services.Logs.Abstractions;
 using DnsmasqWebUI.Models.Config;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
+using System.Text;
+using DnsmasqWebUI.Infrastructure.Services.Common.Files;
 
 namespace DnsmasqWebUI.Infrastructure.Services.Logs;
 
@@ -13,6 +15,7 @@ public sealed class LoggingSettingsService : ILoggingSettingsService
     private readonly IConfiguration _configuration;
     private readonly IConfigurationRoot _configurationRoot;
     private readonly RuntimeOverridesOptions _overridesOptions;
+    private readonly object _writeGate = new();
 
     public LoggingSettingsService(IConfiguration configuration, IOptions<RuntimeOverridesOptions> overridesOptions)
     {
@@ -28,8 +31,11 @@ public sealed class LoggingSettingsService : ILoggingSettingsService
     {
         var level = ParseLevel(logLevel)
             ?? throw new ArgumentException("Invalid LogLevel. Use Trace, Debug, Information, Warning, Error, or Critical.", nameof(logLevel));
-        UpdateOverrides(GetOverridesPath(), logLevel: level, excludedPrefixes: null);
-        _configurationRoot.Reload();
+        lock (_writeGate)
+        {
+            UpdateOverrides(GetOverridesPath(), logLevel: level, excludedPrefixes: null);
+            _configurationRoot.Reload();
+        }
         return LevelName(level);
     }
 
@@ -38,8 +44,11 @@ public sealed class LoggingSettingsService : ILoggingSettingsService
     public IReadOnlyList<string> SetFilters(IReadOnlyList<string>? excludedCategoryPrefixes)
     {
         var prefixes = (excludedCategoryPrefixes ?? []).ToList();
-        UpdateOverrides(GetOverridesPath(), logLevel: null, excludedPrefixes: prefixes);
-        _configurationRoot.Reload();
+        lock (_writeGate)
+        {
+            UpdateOverrides(GetOverridesPath(), logLevel: null, excludedPrefixes: prefixes);
+            _configurationRoot.Reload();
+        }
         return prefixes;
     }
 
@@ -48,16 +57,19 @@ public sealed class LoggingSettingsService : ILoggingSettingsService
         var path = GetOverridesPath();
         try
         {
-            var root = LoadOverrides(path);
-            if (root["AppLogs"] is JsonObject appLogs)
+            lock (_writeGate)
             {
-                appLogs.Remove("ExcludedCategoryPrefixesOverrides");
-                if (appLogs.Count == 0)
-                    root.Remove("AppLogs");
+                var root = LoadOverrides(path);
+                if (root["AppLogs"] is JsonObject appLogs)
+                {
+                    appLogs.Remove("ExcludedCategoryPrefixesOverrides");
+                    if (appLogs.Count == 0)
+                        root.Remove("AppLogs");
+                }
+                WriteOverrides(path, root);
+                _configurationRoot.Reload();
+                return AppLogsConfigHelper.GetDefaultExcludedPrefixes(_configuration);
             }
-            WriteOverrides(path, root);
-            _configurationRoot.Reload();
-            return AppLogsConfigHelper.GetDefaultExcludedPrefixes(_configuration);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -80,10 +92,8 @@ public sealed class LoggingSettingsService : ILoggingSettingsService
             var root = LoadOverrides(filePath);
             if (logLevel.HasValue)
             {
-                root["Logging"] = new JsonObject
-                {
-                    ["LogLevel"] = new JsonObject { ["Default"] = LevelName(logLevel.Value) }
-                };
+                var logging = GetOrCreateObject(root, "Logging");
+                GetOrCreateObject(logging, "LogLevel")["Default"] = LevelName(logLevel.Value);
             }
 
             if (excludedPrefixes != null)
@@ -91,10 +101,7 @@ public sealed class LoggingSettingsService : ILoggingSettingsService
                 JsonNode?[] values = excludedPrefixes.Count == 0
                     ? [JsonValue.Create(AppLogsConfigHelper.ExplicitlyEmptySentinel)]
                     : excludedPrefixes.Select(prefix => (JsonNode?)JsonValue.Create(prefix)).ToArray();
-                root["AppLogs"] = new JsonObject
-                {
-                    ["ExcludedCategoryPrefixesOverrides"] = new JsonArray(values)
-                };
+                GetOrCreateObject(root, "AppLogs")["ExcludedCategoryPrefixesOverrides"] = new JsonArray(values);
             }
 
             WriteOverrides(filePath, root);
@@ -107,18 +114,31 @@ public sealed class LoggingSettingsService : ILoggingSettingsService
 
     private static void WriteOverrides(string filePath, JsonObject root)
     {
-        var directory = Path.GetDirectoryName(filePath);
-        if (!string.IsNullOrEmpty(directory))
-            Directory.CreateDirectory(directory);
-        File.WriteAllText(filePath, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        var content = Encoding.UTF8.GetBytes(root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+        AtomicFileWriter.WriteAllBytesAsync(filePath, content,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite).GetAwaiter().GetResult();
+    }
+
+    private static JsonObject GetOrCreateObject(JsonObject parent, string key)
+    {
+        if (parent[key] is JsonObject existing) return existing;
+        if (parent[key] != null) throw new JsonException($"The '{key}' configuration section must be an object.");
+        var created = new JsonObject();
+        parent[key] = created;
+        return created;
     }
 
     private static JsonObject LoadOverrides(string filePath)
     {
         if (!File.Exists(filePath))
             return new JsonObject();
-        var node = JsonNode.Parse(File.ReadAllText(filePath));
-        return node as JsonObject ?? new JsonObject();
+        // Match the configuration provider's case-insensitive key semantics and accepted JSON
+        // syntax. Otherwise a lowercase section can gain a duplicate canonical-name section
+        // which only fails during reload, after the replacement has already been published.
+        var node = JsonNode.Parse(File.ReadAllText(filePath),
+            new JsonNodeOptions { PropertyNameCaseInsensitive = true },
+            new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+        return node as JsonObject ?? throw new JsonException("The overrides document must be a JSON object.");
     }
 
     private static string LevelName(LogLevel level) => level switch

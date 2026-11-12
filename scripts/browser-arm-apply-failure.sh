@@ -11,6 +11,7 @@ fail() {
 
 PROJECT=""
 COMPOSE=""
+BLOCK_FILE_RECOVERY=false
 while [ $# -gt 0 ]; do
   case "$1" in
     --project)
@@ -19,6 +20,7 @@ while [ $# -gt 0 ]; do
     --compose)
       shift; [ $# -gt 0 ] || fail "--compose requires a value"; COMPOSE=$1; shift
       ;;
+    --block-file-recovery) BLOCK_FILE_RECOVERY=true; shift ;;
     *) fail "unknown argument: $1" ;;
   esac
 done
@@ -36,7 +38,14 @@ docker compose -p "$PROJECT" -f "$COMPOSE" exec -T app sh -c '
   printf "%s\n" \
     "#!/bin/sh" \
     "if [ \"\${1:-}\" = \"--test\" ] || [ \"\${1:-}\" = \"--version\" ]; then exec \"\$0.browser-acceptance-real\" \"\$@\"; fi" \
-    "mv \"\$0.browser-acceptance-real\" \"\$0\"" \
-    "exit 1" > "$target"
+    "mv \"\$0.browser-acceptance-real\" \"\$0\"" > "$target"
+  if [ "$1" = true ]; then
+    # Force the automatic file restore to fail before replacement. The separate manual-restore
+    # fixture owns a pre-save copy and repairs this deliberate obstacle before the UI retry.
+    printf "%s\n" \
+      "mv /data/zz-dnsmasq-webui.conf /data/.browser-manual-failed-config" \
+      "mkdir /data/zz-dnsmasq-webui.conf" >> "$target"
+  fi
+  printf "%s\n" "exit 1" >> "$target"
   chmod 755 "$target"
-'
+' fixture "$BLOCK_FILE_RECOVERY"

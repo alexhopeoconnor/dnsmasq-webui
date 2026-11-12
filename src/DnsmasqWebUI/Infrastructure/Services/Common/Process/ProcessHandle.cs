@@ -161,8 +161,9 @@ internal sealed class ProcessHandle : IProcessHandle
         // Do this before waiting on redirected streams: a surviving child can keep one of
         // those pipes open and otherwise gets a grace period in which it could still mutate
         // DNS state after its parent has reported success.
-        var normalCleanupCompleted = !LinuxProcessGroup.Exists(_processGroupId)
-            || await TerminateOwnedProcessGroupAsync();
+        // Cache even an already-absent group as completed. Dispose must not probe the numeric
+        // PGID again after draining streams, when that identifier could have been reused.
+        var normalCleanupCompleted = await TerminateOwnedProcessGroupAsync();
 
         await WaitForStreamsClosedAsync();
         CompleteChannelIfNeeded();

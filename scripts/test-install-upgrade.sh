@@ -34,16 +34,42 @@ chmod 755 "$INSTALL_DIR/DnsmasqWebUI"
 printf 'ASPNETCORE_URLS="http://127.0.0.1:9191"\n' > "$INSTALL_DIR/dnsmasq-webui.env"
 CONFIG_VARS_FILE=$(mktemp)
 printf 'Application__ApplicationTitle=Updated title\n' > "$CONFIG_VARS_FILE"
+DNSMASQ_INSTALL_STARTUP_TIMEOUT_SECONDS=2
+export DNSMASQ_INSTALL_STARTUP_TIMEOUT_SECONDS
+# Make timeout cases deterministic without delaying the suite.
+sleep() { :; }
 # Mock every systemd interaction, including a pre-existing active disabled unit.
 systemctl_for_install() {
   case "$1" in
-    show) printf '%s\n' "$INSTALL_DIR" ;;
-    is-active) return 0 ;;
+    show)
+      case "$4" in
+        WorkingDirectory) printf '%s\n' "$INSTALL_DIR" ;;
+        MainPID) printf '2345\n' ;;
+        User) id -u ;;
+        Group) id -g ;;
+        *) return 1 ;;
+      esac ;;
+    is-active)
+      [ "$mode" != inactive ] || return 3
+      if [ "$mode" = late-failure ] && [ -e "$CASE_DIR/start-attempted" ]; then return 3; fi
+      return 0 ;;
     stop|start)
       printf '%s\n' "$1" >> "$CASE_DIR/service-calls"
       if [ "$1" = start ] && [ "$mode" = restart-failure ] && [ ! -e "$CASE_DIR/start-failed" ]; then
         : > "$CASE_DIR/start-failed"
         return 9
+      fi
+      if [ "$1" = start ]; then
+        : > "$CASE_DIR/start-attempted"
+        if [ -f "$INSTALL_DIR/.dnsmasq-webui-startup/token" ]; then
+          token=$(cat "$INSTALL_DIR/.dnsmasq-webui-startup/token")
+          case "$mode" in
+            startup-timeout|late-failure) ;;
+            stale-marker) printf 'previous-token 2345\n' > "$INSTALL_DIR/.dnsmasq-webui-startup/ready" ;;
+            wrong-pid) printf '%s 9999\n' "$token" > "$INSTALL_DIR/.dnsmasq-webui-startup/ready" ;;
+            *) printf '%s 2345\n' "$token" > "$INSTALL_DIR/.dnsmasq-webui-startup/ready" ;;
+          esac
+        fi
       fi
       ;;
     *) printf 'unexpected systemctl operation: %s\n' "$*" >&2; return 1 ;;
@@ -71,29 +97,31 @@ install_systemd_unit "$INSTALL_DIR"
 finish_install
 [ "$(cat "$INSTALL_DIR/appsettings.json")" = 'custom settings' ]
 [ "$(cat "$INSTALL_DIR/appsettings.Overrides.json")" = 'runtime overrides' ]
+[ "$(cat "$INSTALL_DIR/bundled-defaults/appsettings.json")" = 'bundled defaults' ]
+[ ! -e "$INSTALL_DIR/.dnsmasq-webui-startup" ]
 [ ! -e "$INSTALL_DIR/obsolete.dll" ]
 [ -f "$BACKUP_DIR/previous/obsolete.dll" ]
 grep -Fqx 'Application__ApplicationTitle="Updated title"' "$INSTALL_DIR/dnsmasq-webui.env"
 CASE
 
-for mode in success bad-runtime old-release rollback restart-failure; do
+for mode in success inactive bad-runtime old-release rollback restart-failure late-failure startup-timeout stale-marker wrong-pid; do
   case_dir="$TEST_DIR/$mode"
   mkdir "$case_dir"
   if run_test_shell "$TEST_DIR/run-case.sh" "$TEST_DIR/helpers.sh" "$case_dir" "$mode"; then
-    [ "$mode" = success ] || { printf 'FAIL: %s unexpectedly succeeded\n' "$mode" >&2; exit 1; }
+    case "$mode" in success|inactive) ;; *) printf 'FAIL: %s unexpectedly succeeded\n' "$mode" >&2; exit 1 ;; esac
   else
-    [ "$mode" != success ] || { printf 'FAIL: staged upgrade failed\n' >&2; exit 1; }
+    case "$mode" in success|inactive) printf 'FAIL: staged upgrade failed\n' >&2; exit 1 ;; esac
     [ -f "$case_dir/install/obsolete.dll" ] || { printf 'FAIL: original install lost\n' >&2; exit 1; }
     [ "$(cat "$case_dir/install/appsettings.json")" = 'custom settings' ]
   fi
-  if [ "$mode" = success ]; then
+  if [ "$mode" = success ] || [ "$mode" = inactive ]; then
     [ -f "$case_dir/link-created" ]
   else
     [ ! -e "$case_dir/link-created" ] || { printf 'FAIL: failed install changed command link\n' >&2; exit 1; }
   fi
-  if [ "$mode" = bad-runtime ] || [ "$mode" = old-release ]; then
+  if [ "$mode" = bad-runtime ] || [ "$mode" = old-release ] || [ "$mode" = inactive ]; then
     [ ! -e "$case_dir/service-calls" ] || { printf 'FAIL: preflight stopped service\n' >&2; exit 1; }
-  elif [ "$mode" = restart-failure ]; then
+  elif [ "$mode" = restart-failure ] || [ "$mode" = late-failure ] || [ "$mode" = startup-timeout ] || [ "$mode" = stale-marker ] || [ "$mode" = wrong-pid ]; then
     [ "$(cat "$case_dir/service-calls")" = "$(printf 'stop\nstart\nstop\nstart')" ] || {
       printf 'FAIL: failed start did not restore prior service\n' >&2; exit 1;
     }

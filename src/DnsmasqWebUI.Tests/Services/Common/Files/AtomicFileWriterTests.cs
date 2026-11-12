@@ -3,6 +3,8 @@ using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text.Json;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using DnsmasqWebUI.Infrastructure.Services.Common.Files;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config;
 using DnsmasqWebUI.Models.Config;
@@ -11,7 +13,8 @@ using Microsoft.Extensions.Options;
 
 namespace DnsmasqWebUI.Tests.Services.Common.Files;
 
-// umask is process-wide. This collection does not overlap any other test collection.
+// umask-changing cases execute only in a filtered child test process. The collection also
+// serializes theory rows inside that child; the main test runner never changes its umask.
 [CollectionDefinition("Linux file permissions", DisableParallelization = true)]
 public sealed class LinuxFilePermissionsCollection;
 
@@ -27,6 +30,7 @@ public sealed class AtomicFileWriterTests : IDisposable
     [Fact]
     public async Task New_file_is_readable_by_dnsmasq_even_with_a_private_umask()
     {
+        if (await RunInChildProcessAsync()) return;
         var previousMask = Native.Umask(0x3f); // 0077
         try
         {
@@ -44,6 +48,7 @@ public sealed class AtomicFileWriterTests : IDisposable
     [Fact]
     public async Task Config_writer_creates_readable_implicit_hosts_and_preserves_config_permissions()
     {
+        if (await RunInChildProcessAsync()) return;
         var main = Path.Combine(_directory, "dnsmasq.conf");
         var managedConfig = Path.Combine(_directory, "managed.conf");
         await File.WriteAllTextAsync(main, "port=53\n");
@@ -77,6 +82,7 @@ public sealed class AtomicFileWriterTests : IDisposable
     [Fact]
     public async Task New_parent_directories_are_traversable_under_private_umask_without_changing_existing_parents()
     {
+        if (await RunInChildProcessAsync()) return;
         File.SetUnixFileMode(_directory, (UnixFileMode)0x1c0); // existing 0700
         var first = Path.Combine(_directory, "new-parent");
         var second = Path.Combine(first, "new-child");
@@ -113,6 +119,7 @@ public sealed class AtomicFileWriterTests : IDisposable
     [InlineData(0x1a4)] // 0644
     public async Task Replacement_preserves_existing_mode_owner_and_group(int mode)
     {
+        if (await RunInChildProcessAsync()) return;
         await File.WriteAllTextAsync(Target, "original");
         File.SetUnixFileMode(Target, (UnixFileMode)mode);
         var before = LinuxFileMetadata.Capture(Target)!;
@@ -132,6 +139,38 @@ public sealed class AtomicFileWriterTests : IDisposable
         {
             Native.Umask(previousMask);
         }
+    }
+
+    private static async Task<bool> RunInChildProcessAsync([CallerMemberName] string testMethod = "")
+    {
+        const string childVariable = "DNSMASQ_WEBUI_UMASK_CHILD";
+        if (Environment.GetEnvironmentVariable(childVariable) == testMethod)
+            return false;
+
+        var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        start.ArgumentList.Add("vstest");
+        start.ArgumentList.Add(typeof(AtomicFileWriterTests).Assembly.Location);
+        start.ArgumentList.Add("--TestCaseFilter:FullyQualifiedName=" + typeof(AtomicFileWriterTests).FullName + "." + testMethod);
+        start.Environment[childVariable] = testMethod;
+        using var child = System.Diagnostics.Process.Start(start)!;
+        var stdout = child.StandardOutput.ReadToEndAsync();
+        var stderr = child.StandardError.ReadToEndAsync();
+        try
+        {
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(90));
+        }
+        catch
+        {
+            child.Kill(entireProcessTree: true);
+            throw;
+        }
+        Assert.True(child.ExitCode == 0, await stdout + Environment.NewLine + await stderr);
+        return true;
     }
 
     [Fact]
