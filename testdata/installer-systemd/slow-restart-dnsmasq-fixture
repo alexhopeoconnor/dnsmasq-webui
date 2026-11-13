@@ -1,0 +1,7 @@
+#!/bin/sh
+# Test-only slow restart used by the startup-timeout rejection case. The app is
+# genuine and active, but its hosted startup does not complete before the
+# installer's configured timeout.
+set -eu
+sleep 8
+exec systemctl restart dnsmasq-fixture.service

@@ -122,13 +122,6 @@
                             <p class="text-muted small mb-1"><strong>Command output</strong></p>
                             <pre class="ec-save-modal-pre border rounded p-2 bg-light small mb-0 text-body">@GetApplyFailedOutput(SaveResult)</pre>
                         </div>
-                        @if (SaveResult.ManualRecoveryRequired)
-                        {
-                            <div class="alert alert-danger" role="alert">
-                                <strong>Manual recovery required.</strong> The previous daemon state could not be confirmed.
-                                Check dnsmasq and the command output before trying another save.
-                            </div>
-                        }
                     </div>
                 }
                 else if (SaveState == EffectiveConfigSaveFlow.SaveUiState.RestoreFailed && RestoreResult != null)
@@ -306,6 +299,18 @@
                         </div>
                     }
                 }
+                @if (RecoveryWarning is { } recovery)
+                {
+                    <div class="alert alert-danger ec-save-modal-manual-recovery" role="alert">
+                        <p class="mb-1"><strong>@recovery.Heading</strong></p>
+                        <p class="mb-1">@recovery.FilesStatus @recovery.ProcessStatus</p>
+                        <p class="mb-0">
+                            Your draft has not been discarded. Check dnsmasq and the command output
+                            before trying another save or restore. Do not retry commands while an
+                            earlier process may still be running.
+                        </p>
+                    </div>
+                }
             </div>
             <div class="modal-footer ec-save-modal-footer">
                 @if ((SaveState == EffectiveConfigSaveFlow.SaveUiState.ReloadFailed || SaveState == EffectiveConfigSaveFlow.SaveUiState.ValidateFailed || SaveState == EffectiveConfigSaveFlow.SaveUiState.WriteFailed) && SaveResult?.Backups?.Count > 0 && SaveResult.RolledBack == false)
@@ -326,7 +331,7 @@
                 else if (SaveState != EffectiveConfigSaveFlow.SaveUiState.Saving && SaveState != EffectiveConfigSaveFlow.SaveUiState.RestoreInProgress)
                 {
                     <button type="button" class="btn btn-secondary" @onclick="Close"><i class="bi bi-x me-1" aria-hidden="true"></i>Cancel</button>
-                    <button type="button" class="btn btn-primary" @onclick="Save" disabled="@(PendingChanges.Count == 0 || HasBlockingValidationErrors)"><i class="bi bi-floppy-fill me-1" aria-hidden="true"></i>Save</button>
+                    <button type="button" class="btn btn-primary" @onclick="Save" disabled="@(PendingChanges.Count == 0 || HasBlockingValidationErrors || RecoveryWarning != null)"><i class="bi bi-floppy-fill me-1" aria-hidden="true"></i>Save</button>
                 }
             </div>
         </div>
@@ -373,6 +378,87 @@
     private IReadOnlyList<FieldIssue> ValidationErrors => Session.Draft.GetValidationSummary().Where(i => i.Severity == FieldIssueSeverity.Error).ToList();
     private IReadOnlyList<FieldIssue> ValidationWarnings => Session.Draft.GetValidationSummary().Where(i => i.Severity == FieldIssueSeverity.Warning).ToList();
     private bool HasBlockingValidationErrors => Session.Draft.HasBlockingValidationErrors();
+
+    /// <summary>
+    /// Shared recovery warning rendered after every failure branch. A validation command that timed
+    /// out or was cancelled is ordinary validation failure when its owned process group is confirmed
+    /// gone. Manual recovery is required, or the warning is shown, only when automatic recovery could
+    /// not establish a known-good state or validation cleanup itself was not confirmed. The backend's
+    /// operation block remains authoritative; this warning only explains the state and never clears
+    /// the draft.
+    /// </summary>
+    private RecoveryWarningView? RecoveryWarning
+    {
+        get
+        {
+            if (SaveState is EffectiveConfigSaveFlow.SaveUiState.Saving
+                or EffectiveConfigSaveFlow.SaveUiState.RestoreInProgress
+                or EffectiveConfigSaveFlow.SaveUiState.Review)
+            {
+                return null;
+            }
+
+            if (SaveState == EffectiveConfigSaveFlow.SaveUiState.RestoreFailed && RestoreResult is { } restore)
+            {
+                if (!IsRecoveryUncertain(restore.ManualRecoveryRequired, restore.ValidationCleanupCompleted))
+                    return null;
+
+                return new RecoveryWarningView(
+                    RecoveryHeading(restore.ManualRecoveryRequired, restore.ValidationCleanupCompleted),
+                    restore.RolledBack
+                        ? "The managed files were restored to the state from immediately before this restore."
+                        : "The managed files may not match the state from immediately before this restore.",
+                    RecoveryProcessStatus(restore.PreviousDaemonStateRecovered, restore.ValidationCleanupCompleted));
+            }
+
+            if (SaveResult is not { } save ||
+                !IsRecoveryUncertain(save.ManualRecoveryRequired, save.ValidationCleanupCompleted))
+            {
+                return null;
+            }
+
+            return new RecoveryWarningView(
+                RecoveryHeading(save.ManualRecoveryRequired, save.ValidationCleanupCompleted),
+                save.PreviousFilesRestored
+                    ? "The managed files were restored to the state from before this save."
+                    : "The managed files may not match the state from before this save.",
+                RecoveryProcessStatus(save.PreviousDaemonStateRecovered, save.ValidationCleanupCompleted));
+        }
+    }
+
+    private static bool IsRecoveryUncertain(
+        bool manualRecoveryRequired,
+        bool validationCleanupCompleted) =>
+        manualRecoveryRequired || !validationCleanupCompleted;
+
+    private static string RecoveryHeading(
+        bool manualRecoveryRequired,
+        bool validationCleanupCompleted) =>
+        manualRecoveryRequired
+            ? "Manual recovery required."
+            : !validationCleanupCompleted
+                ? "Validation cleanup could not be confirmed."
+                : "Recovery needs attention.";
+
+    private static string RecoveryProcessStatus(
+        bool previousDaemonStateRecovered,
+        bool validationCleanupCompleted)
+    {
+        if (!validationCleanupCompleted)
+        {
+            return "The validator's owned process group could not be confirmed terminated, so further " +
+                   "operations are blocked until the process state is checked and the UI is restarted.";
+        }
+
+        return previousDaemonStateRecovered
+            ? "The previous dnsmasq process state was confirmed."
+            : "The dnsmasq process state could not be confirmed.";
+    }
+
+    private sealed record RecoveryWarningView(
+        string Heading,
+        string FilesStatus,
+        string ProcessStatus);
 
     private static string GetValidationFailedOutput(EffectiveConfigSaveResult result)
     {

@@ -186,6 +186,200 @@ public class DraftPageInteractionTests
     }
 
     [Fact]
+    public async Task Hosts_ExternalManagedFileChange_ShowsAccessibleConflictBeforeSave()
+    {
+        await using var context = new PageInteractionTestContext();
+        context.HostsClient.Entries = [Host("original")];
+        context.Session.Draft.SetManagedHostsDraft([Host("original")], [Host("mine")], "/managed.hosts");
+        var page = context.Render<HostsPage>();
+
+        context.HostsClient.Entries = [Host("external")];
+        Button(page, "Refresh").Click();
+
+        page.WaitForAssertion(() =>
+        {
+            var warning = page.Find(".hosts-draft-conflict");
+            Assert.Equal("alert", warning.GetAttribute("role"));
+            Assert.Contains("changed outside this draft", warning.TextContent);
+            var discard = warning.QuerySelectorAll("button")
+                .Single(button => button.TextContent.Trim() == "Discard Hosts draft and reload");
+            Assert.NotNull(discard);
+            Assert.Equal("original", context.Session.Draft.ManagedHostsDraft!.OldEntries[0].Names[0]);
+        });
+    }
+
+    [Fact]
+    public async Task Hosts_RevisitAfterExternalChange_ShowsConflictWithoutRebasingDraft()
+    {
+        await using var context = new PageInteractionTestContext();
+        context.HostsClient.Entries = [Host("original")];
+        context.Session.Draft.SetManagedHostsDraft([Host("original")], [Host("mine")], "/managed.hosts");
+        var page = context.Render<HostsPage>();
+        page.Dispose();
+
+        context.HostsClient.Entries = [Host("external")];
+        var revisited = context.Render<HostsPage>();
+
+        revisited.WaitForAssertion(() =>
+        {
+            Assert.NotNull(revisited.Find(".hosts-draft-conflict"));
+            Assert.Equal("original", context.Session.Draft.ManagedHostsDraft!.OldEntries[0].Names[0]);
+            Assert.Equal("mine", context.Session.Draft.ManagedHostsDraft.NewEntries[0].Names[0]);
+        });
+    }
+
+    [Fact]
+    public async Task Hosts_DiscardConflictDraft_ReloadsDiskAndPreservesOtherStagedChanges()
+    {
+        await using var context = new PageInteractionTestContext();
+        context.HostsClient.Entries = [Host("original")];
+        context.Session.Draft.SetManagedHostsDraft([Host("original")], [Host("mine")], "/managed.hosts");
+        context.Session.Draft.TrackCommit(new("dns-records", "mx-target", null, "staged.example", null));
+        var page = context.Render<HostsPage>();
+
+        context.HostsClient.Entries = [Host("external")];
+        Button(page, "Refresh").Click();
+        page.WaitForAssertion(() => Assert.NotNull(page.Find(".hosts-draft-conflict")));
+
+        page.Find(".hosts-draft-conflict").QuerySelectorAll("button")
+            .Single(button => button.TextContent.Trim() == "Discard Hosts draft and reload")
+            .Click();
+
+        page.WaitForAssertion(() =>
+        {
+            Assert.Null(context.Session.Draft.ManagedHostsDraft);
+            var pending = Assert.IsType<PendingOptionChange>(Assert.Single(context.Session.Draft.PendingChanges));
+            Assert.Equal("mx-target", pending.OptionName);
+            Assert.Empty(page.FindAll(".hosts-draft-conflict"));
+            Assert.Contains("external", page.Markup);
+        });
+    }
+
+    [Fact]
+    public async Task Hosts_DiscardReadFailure_RetainsDraftInlineEditAndOffersRetry()
+    {
+        await using var context = new PageInteractionTestContext();
+        context.HostsClient.Entries = [Host("original")];
+        context.Session.Draft.SetManagedHostsDraft([Host("original")], [Host("mine")], "/managed.hosts");
+        context.Session.Draft.TrackCommit(new("dns-records", "mx-target", null, "staged.example", null));
+        var page = context.Render<HostsPage>();
+
+        context.HostsClient.Entries = [Host("external")];
+        Button(page, "Refresh").Click();
+        page.WaitForAssertion(() => Assert.NotNull(page.Find(".hosts-draft-conflict")));
+
+        page.Find("tr.hosts-row--editable").Click();
+        Button(page, "Edit").Click();
+        page.Find("tr.hosts-row--editing input").Input("192.0.2.77");
+
+        context.HostsClient.Failure = new HttpRequestException("Unavailable");
+        Button(page.Find(".hosts-draft-conflict"), "Discard Hosts draft and reload").Click();
+
+        page.WaitForAssertion(() =>
+        {
+            var warning = page.Find(".hosts-draft-conflict");
+            Assert.Contains("could not be read", warning.TextContent);
+            Assert.Equal("192.0.2.77", page.Find("tr.hosts-row--editing input").GetAttribute("value"));
+            Assert.Equal("original", context.Session.Draft.ManagedHostsDraft!.OldEntries[0].Names[0]);
+            Assert.Equal("mine", context.Session.Draft.ManagedHostsDraft.NewEntries[0].Names[0]);
+            Assert.Single(context.Session.Draft.PendingChanges.OfType<PendingOptionChange>());
+            Assert.NotNull(Button(warning, "Retry"));
+        });
+
+        context.HostsClient.Failure = null;
+        context.HostsClient.Entries = [Host("external-updated")];
+        Button(page.Find(".hosts-draft-conflict"), "Retry").Click();
+
+        page.WaitForAssertion(() =>
+        {
+            Assert.Null(context.Session.Draft.ManagedHostsDraft);
+            Assert.Empty(page.FindAll(".hosts-draft-conflict"));
+            Assert.Empty(page.FindAll("tr.hosts-row--editing"));
+            Assert.Contains("external-updated", page.Markup);
+            Assert.Single(context.Session.Draft.PendingChanges.OfType<PendingOptionChange>());
+        });
+    }
+
+    [Fact]
+    public async Task Hosts_SupersededDiscardRead_DoesNotClearDraft()
+    {
+        await using var context = new PageInteractionTestContext();
+        context.HostsClient.Entries = [Host("original")];
+        context.Session.Draft.SetManagedHostsDraft([Host("original")], [Host("mine")], "/managed.hosts");
+        var page = context.Render<HostsPage>();
+
+        context.HostsClient.Entries = [Host("external")];
+        Button(page, "Refresh").Click();
+        page.WaitForAssertion(() => Assert.NotNull(page.Find(".hosts-draft-conflict")));
+
+        var delayedRead = new TaskCompletionSource<IReadOnlyList<HostEntry>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        context.HostsClient.Handler = _ =>
+        {
+            var call = Interlocked.Increment(ref calls);
+            return call == 1
+                ? delayedRead.Task
+                : Task.FromResult<IReadOnlyList<HostEntry>>([Host("external-refresh")]);
+        };
+
+        var discardClick = page.InvokeAsync(() =>
+            Button(page.Find(".hosts-draft-conflict"), "Discard Hosts draft and reload").ClickAsync());
+        page.WaitForAssertion(() => Assert.Equal(1, Volatile.Read(ref calls)));
+
+        Button(page, "Refresh").Click();
+        page.WaitForAssertion(() => Assert.Equal(2, Volatile.Read(ref calls)));
+
+        delayedRead.SetResult([Host("external")]);
+        page.WaitForAssertion(() =>
+        {
+            Assert.NotNull(context.Session.Draft.ManagedHostsDraft);
+            Assert.Equal("mine", context.Session.Draft.ManagedHostsDraft!.NewEntries[0].Names[0]);
+            Assert.NotNull(page.Find(".hosts-draft-conflict"));
+        });
+        await discardClick;
+    }
+
+    [Fact]
+    public async Task Hosts_AliasOnlyExternalChange_ShowsConflictBeforeSave()
+    {
+        await using var context = new PageInteractionTestContext();
+        context.HostsClient.Entries = [HostWithNames("original", "alias-one")];
+        context.Session.Draft.SetManagedHostsDraft(
+            [HostWithNames("original", "alias-one")],
+            [Host("mine")],
+            "/managed.hosts");
+        var page = context.Render<HostsPage>();
+
+        context.HostsClient.Entries = [HostWithNames("original", "alias-two")];
+        Button(page, "Refresh").Click();
+
+        page.WaitForAssertion(() =>
+        {
+            var warning = page.Find(".hosts-draft-conflict");
+            Assert.Contains("changed outside this draft", warning.TextContent);
+            Assert.Equal(
+                ["original", "alias-one"],
+                context.Session.Draft.ManagedHostsDraft!.OldEntries[0].Names);
+        });
+    }
+
+    [Fact]
+    public async Task Hosts_DestinationChange_ShowsDestinationWarningInsteadOfStaleConflict()
+    {
+        await using var context = new PageInteractionTestContext();
+        context.HostsClient.Entries = [Host("original")];
+        context.Session.Draft.SetManagedHostsDraft([Host("original")], [Host("mine")], "/old-managed.hosts");
+
+        var page = context.Render<HostsPage>();
+
+        page.WaitForAssertion(() =>
+        {
+            Assert.Contains("destination changed", page.Markup);
+            Assert.Empty(page.FindAll(".hosts-draft-conflict"));
+        });
+    }
+
+    [Fact]
     public async Task Hosts_InitialLoadFailureShowsRetryInsteadOfEndlessSpinner()
     {
         await using var context = new PageInteractionTestContext();
@@ -267,8 +461,19 @@ public class DraftPageInteractionTests
         where T : Microsoft.AspNetCore.Components.IComponent =>
         page.FindAll("button").Single(button => button.TextContent.Trim() == text);
 
+    private static AngleSharp.Dom.IElement Button(AngleSharp.Dom.IElement root, string text) =>
+        root.QuerySelectorAll("button").Single(button => button.TextContent.Trim() == text);
+
     private static HostEntry Host(string name) => new()
     {
         Id = $"192.0.2.1|{name}", LineNumber = 1, Address = "192.0.2.1", Names = [name]
+    };
+
+    private static HostEntry HostWithNames(params string[] names) => new()
+    {
+        Id = $"192.0.2.1|{string.Join(",", names)}",
+        LineNumber = 1,
+        Address = "192.0.2.1",
+        Names = [.. names]
     };
 }

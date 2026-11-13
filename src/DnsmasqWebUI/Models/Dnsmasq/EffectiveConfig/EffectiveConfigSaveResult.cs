@@ -36,6 +36,18 @@ public record EffectiveConfigSaveResult(
     /// <summary>True when either the required restart or the hosts-only reload completed.</summary>
     public bool Applied => Restarted || Reloaded;
 
+    /// <summary>True when the validation command reported a timeout.</summary>
+    public bool ValidationTimedOut { get; init; }
+
+    /// <summary>True when the validation command was cancelled by its caller.</summary>
+    public bool ValidationCancelled { get; init; }
+
+    /// <summary>
+    /// True when the validation process's owned process group was confirmed terminated.
+    /// Defaults to true when validation was skipped.
+    /// </summary>
+    public bool ValidationCleanupCompleted { get; init; } = true;
+
     /// <summary>
     /// True when a write was reverted automatically after validation or reload failed.
     /// The pending draft remains available so the user can correct it rather than losing work.

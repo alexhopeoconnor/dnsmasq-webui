@@ -16,4 +16,17 @@ public record ConfigValidationResult(
     int ExitCode,
     string? StdOut,
     string? StdErr,
-    string? UserMessage);
+    string? UserMessage)
+{
+    /// <summary>True when the validation command reported a timeout.</summary>
+    public bool TimedOut { get; init; }
+
+    /// <summary>True when the validation command was cancelled by its caller.</summary>
+    public bool Cancelled { get; init; }
+
+    /// <summary>
+    /// True when the validation process's owned process group was confirmed terminated.
+    /// Defaults to true so a skipped validation has no uncertain completion boundary.
+    /// </summary>
+    public bool CleanupCompleted { get; init; } = true;
+}

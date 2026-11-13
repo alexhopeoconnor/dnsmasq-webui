@@ -24,7 +24,7 @@ public static class HostsFileLineParser
     private static readonly TextParser<(string address, List<string> names)> Content =
         from address in TokenField
         from _ in Span.WhiteSpace
-        from names in TokenField.AtLeastOnce()
+        from names in TokenField.AtLeastOnceDelimitedBy(Span.WhiteSpace)
         select (address, names.ToList());
 
     // Full line: if starts with #, treat entire line as comment (do not parse rest as address/names); else parse Content.

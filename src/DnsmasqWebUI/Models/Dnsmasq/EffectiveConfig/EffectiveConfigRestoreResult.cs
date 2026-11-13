@@ -19,8 +19,23 @@ public record EffectiveConfigRestoreResult(
     /// </summary>
     public bool Reloaded { get; init; }
 
+    /// <summary>True when the validation command reported a timeout.</summary>
+    public bool ValidationTimedOut { get; init; }
+
+    /// <summary>True when the validation command was cancelled by its caller.</summary>
+    public bool ValidationCancelled { get; init; }
+
+    /// <summary>
+    /// True when the validation process's owned process group was confirmed terminated.
+    /// Defaults to true when validation was skipped.
+    /// </summary>
+    public bool ValidationCleanupCompleted { get; init; } = true;
+
     /// <summary>True when a failed restore was reverted to the state that existed just before it started.</summary>
     public bool RolledBack { get; init; }
+
+    /// <summary>True when recovery also successfully re-established the known-good daemon state.</summary>
+    public bool PreviousDaemonStateRecovered { get; init; }
 
     /// <summary>True when automatic recovery could not restore and apply a known-good state.</summary>
     public bool ManualRecoveryRequired { get; init; }

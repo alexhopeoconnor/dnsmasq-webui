@@ -1,6 +1,8 @@
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config;
 using DnsmasqWebUI.Infrastructure.Services.Common.Files;
 using System.Runtime.Versioning;
+using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Apply;
+using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Apply.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Hosts.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Reload.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Validation.Abstractions;
@@ -532,6 +534,236 @@ public class EffectiveConfigSaveServiceMultiBackupTests
         }
     }
 
+    [Fact]
+    public async Task RestoreAsync_WhenValidationCleanupIsUnconfirmed_RestoresPreRestoreStateButBlocksAndRequiresManualRecovery()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "dnsmasq-restore-validation-cleanup-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var mainPath = Path.Combine(dir, "dnsmasq.conf");
+        var target = Path.Combine(dir, "target.conf");
+        var backup = Path.Combine(dir, "backup.snapshot");
+        File.WriteAllText(mainPath, "port=53\n");
+        File.WriteAllText(target, "before-restore\n");
+        File.WriteAllText(backup, "candidate\n");
+        var metadata = await CreateMetadataManifestAsync(target);
+
+        var options = Options.Create(new DnsmasqOptions { MainConfigPath = mainPath, ManagedFileName = "managed.conf" });
+        var cache = new ConfigSetCache(options, NullLogger<ConfigSetCache>.Instance);
+        var setService = new DnsmasqConfigSetService(cache);
+        try
+        {
+            var validation = new SequenceValidationService(
+                new ConfigValidationResult(false, true, 1, null, "cleanup unknown", "validation failed")
+                {
+                    CleanupCompleted = false
+                });
+            using var coordinator = new DnsmasqOperationCoordinator();
+            var service = CreateRestoreService(setService, cache, validation, coordinator);
+
+            var result = await service.RestoreAsync([new DnsmasqManagedBackup(
+                DnsmasqManagedTargetKind.ManagedConfig, target, backup, MetadataPath: metadata)]);
+
+            Assert.False(result.Restored);
+            Assert.True(result.RolledBack);
+            Assert.True(result.ManualRecoveryRequired);
+            Assert.False(result.PreviousDaemonStateRecovered);
+            Assert.False(result.ValidationCleanupCompleted);
+            Assert.False(result.ValidationTimedOut);
+            Assert.False(result.ValidationCancelled);
+            Assert.Equal("before-restore\n", File.ReadAllText(target));
+            Assert.NotNull(coordinator.BlockedReason);
+
+            var independentScope = CreateRestoreService(setService, cache, validation, coordinator);
+            var next = await independentScope.RestoreAsync([new DnsmasqManagedBackup(
+                DnsmasqManagedTargetKind.ManagedConfig, target, backup, MetadataPath: metadata)]);
+
+            Assert.False(next.Restored);
+            Assert.True(next.ManualRecoveryRequired);
+            Assert.Equal(1, validation.Calls);
+        }
+        finally
+        {
+            cache.Dispose();
+            if (Directory.Exists(dir))
+                Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task RestoreAsync_WhenValidationTimeoutHasConfirmedCleanup_RestoresAndAllowsALaterRestore()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "dnsmasq-restore-validation-timeout-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var mainPath = Path.Combine(dir, "dnsmasq.conf");
+        var target = Path.Combine(dir, "target.conf");
+        var backup = Path.Combine(dir, "backup.snapshot");
+        File.WriteAllText(mainPath, "port=53\n");
+        File.WriteAllText(target, "before-restore\n");
+        File.WriteAllText(backup, "candidate\n");
+        var metadata = await CreateMetadataManifestAsync(target);
+
+        var options = Options.Create(new DnsmasqOptions { MainConfigPath = mainPath, ManagedFileName = "managed.conf" });
+        var cache = new ConfigSetCache(options, NullLogger<ConfigSetCache>.Instance);
+        var setService = new DnsmasqConfigSetService(cache);
+        try
+        {
+            var validation = new SequenceValidationService(
+                new ConfigValidationResult(false, true, 1, null, "timed out", "validation failed")
+                {
+                    TimedOut = true,
+                    CleanupCompleted = true
+                },
+                new ConfigValidationResult(true, true, 0, null, null, "validated"));
+            var reload = new StubReloadService(success: true);
+            using var coordinator = new DnsmasqOperationCoordinator();
+            var service = CreateRestoreService(setService, cache, validation, coordinator, reload);
+
+            var first = await service.RestoreAsync([new DnsmasqManagedBackup(
+                DnsmasqManagedTargetKind.ManagedConfig, target, backup, MetadataPath: metadata)]);
+
+            Assert.False(first.Restored);
+            Assert.True(first.RolledBack);
+            Assert.False(first.ManualRecoveryRequired);
+            Assert.True(first.PreviousDaemonStateRecovered);
+            Assert.True(first.ValidationTimedOut);
+            Assert.False(first.ValidationCancelled);
+            Assert.True(first.ValidationCleanupCompleted);
+            Assert.Equal("before-restore\n", File.ReadAllText(target));
+            Assert.Null(coordinator.BlockedReason);
+            Assert.Equal(0, reload.RestartCalls);
+
+            var second = await service.RestoreAsync([new DnsmasqManagedBackup(
+                DnsmasqManagedTargetKind.ManagedConfig, target, backup, MetadataPath: metadata)]);
+
+            Assert.True(second.Restored);
+            Assert.True(second.Restarted);
+            Assert.Equal("candidate\n", File.ReadAllText(target));
+            Assert.Equal(2, validation.Calls);
+            Assert.Equal(1, reload.RestartCalls);
+            Assert.Null(coordinator.BlockedReason);
+        }
+        finally
+        {
+            cache.Dispose();
+            if (Directory.Exists(dir))
+                Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task RestoreAsync_WhenValidationThrows_RestoresPreRestoreStateAndBlocks()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "dnsmasq-restore-validation-throw-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var mainPath = Path.Combine(dir, "dnsmasq.conf");
+        var target = Path.Combine(dir, "target.conf");
+        var backup = Path.Combine(dir, "backup.snapshot");
+        File.WriteAllText(mainPath, "port=53\n");
+        File.WriteAllText(target, "before-restore\n");
+        File.WriteAllText(backup, "candidate\n");
+        var metadata = await CreateMetadataManifestAsync(target);
+
+        var options = Options.Create(new DnsmasqOptions { MainConfigPath = mainPath, ManagedFileName = "managed.conf" });
+        var cache = new ConfigSetCache(options, NullLogger<ConfigSetCache>.Instance);
+        var setService = new DnsmasqConfigSetService(cache);
+        try
+        {
+            using var coordinator = new DnsmasqOperationCoordinator();
+            var reload = new StubReloadService(success: true);
+            var service = CreateRestoreService(setService, cache, new ThrowingValidationService(), coordinator, reload);
+
+            var result = await service.RestoreAsync([new DnsmasqManagedBackup(
+                DnsmasqManagedTargetKind.ManagedConfig, target, backup, MetadataPath: metadata)]);
+
+            Assert.False(result.Restored);
+            Assert.True(result.RolledBack);
+            Assert.True(result.ManualRecoveryRequired);
+            Assert.False(result.PreviousDaemonStateRecovered);
+            Assert.False(result.ValidationCleanupCompleted);
+            Assert.Equal("before-restore\n", File.ReadAllText(target));
+            Assert.NotNull(coordinator.BlockedReason);
+            Assert.Equal(0, reload.RestartCalls);
+        }
+        finally
+        {
+            cache.Dispose();
+            if (Directory.Exists(dir))
+                Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task RestoreAsync_WhenValidationReportsTimeoutOrCancellationWithSuccess_DoesNotApplyAndRestores(
+        bool timedOut,
+        bool cancelled)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "dnsmasq-restore-validation-inconsistent-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var mainPath = Path.Combine(dir, "dnsmasq.conf");
+        var target = Path.Combine(dir, "target.conf");
+        var backup = Path.Combine(dir, "backup.snapshot");
+        File.WriteAllText(mainPath, "port=53\n");
+        File.WriteAllText(target, "before-restore\n");
+        File.WriteAllText(backup, "candidate\n");
+        var metadata = await CreateMetadataManifestAsync(target);
+
+        var options = Options.Create(new DnsmasqOptions { MainConfigPath = mainPath, ManagedFileName = "managed.conf" });
+        var cache = new ConfigSetCache(options, NullLogger<ConfigSetCache>.Instance);
+        var setService = new DnsmasqConfigSetService(cache);
+        try
+        {
+            var validation = new SequenceValidationService(
+                new ConfigValidationResult(true, true, 0, null, null, "validated")
+                {
+                    TimedOut = timedOut,
+                    Cancelled = cancelled,
+                    CleanupCompleted = true
+                });
+            var reload = new StubReloadService(success: true);
+            using var coordinator = new DnsmasqOperationCoordinator();
+            var service = CreateRestoreService(setService, cache, validation, coordinator, reload);
+
+            var result = await service.RestoreAsync([new DnsmasqManagedBackup(
+                DnsmasqManagedTargetKind.ManagedConfig, target, backup, MetadataPath: metadata)]);
+
+            Assert.False(result.Restored);
+            Assert.True(result.RolledBack);
+            Assert.False(result.ManualRecoveryRequired);
+            Assert.Equal(timedOut, result.ValidationTimedOut);
+            Assert.Equal(cancelled, result.ValidationCancelled);
+            Assert.True(result.ValidationCleanupCompleted);
+            Assert.Equal("before-restore\n", File.ReadAllText(target));
+            Assert.Equal(0, reload.RestartCalls);
+            Assert.Null(coordinator.BlockedReason);
+        }
+        finally
+        {
+            cache.Dispose();
+            if (Directory.Exists(dir))
+                Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static EffectiveConfigSaveService CreateRestoreService(
+        DnsmasqConfigSetService setService,
+        ConfigSetCache cache,
+        IConfigValidationService validation,
+        IDnsmasqOperationCoordinator? coordinator = null,
+        IReloadService? reload = null) =>
+        new(
+            setService,
+            new StubConfigService(),
+            cache,
+            new StubHostsFileService(),
+            validation,
+            new EffectiveConfigSemanticValidationService(new OptionSemanticValidator(Array.Empty<IOptionSemanticHandler>())),
+            reload ?? new StubReloadService(success: true),
+            new StubVersionService(CreateSupportedVersionInfo()),
+            NullLogger<EffectiveConfigSaveService>.Instance,
+            operationCoordinator: coordinator);
+
     private static async Task<string> CreateMetadataManifestAsync(string target)
     {
         var snapshot = await AtomicFileWriter.CaptureSnapshotAsync(target);
@@ -585,6 +817,29 @@ public class EffectiveConfigSaveServiceMultiBackupTests
             Calls++;
             return Task.FromResult(new ConfigValidationResult(_success, true, _success ? 0 : 1, null, null, null));
         }
+    }
+
+    private sealed class SequenceValidationService : IConfigValidationService
+    {
+        private readonly ConfigValidationResult[] _results;
+        private int _next;
+
+        public SequenceValidationService(params ConfigValidationResult[] results) => _results = results;
+
+        public int Calls { get; private set; }
+
+        public Task<ConfigValidationResult> ValidateAsync(CancellationToken ct = default)
+        {
+            Calls++;
+            var index = Math.Min(_next++, _results.Length - 1);
+            return Task.FromResult(_results[index]);
+        }
+    }
+
+    private sealed class ThrowingValidationService : IConfigValidationService
+    {
+        public Task<ConfigValidationResult> ValidateAsync(CancellationToken ct = default) =>
+            throw new IOException("validation completion unknown");
     }
 
     private sealed class StubReloadService : IReloadService

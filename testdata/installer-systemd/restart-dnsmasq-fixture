@@ -1,0 +1,6 @@
+#!/bin/sh
+# Test-only privileged helper for an application running as a dedicated
+# account. The guest test grants this exact command through sudoers; it never
+# changes the application's own permissions.
+set -eu
+exec systemctl restart dnsmasq-fixture.service

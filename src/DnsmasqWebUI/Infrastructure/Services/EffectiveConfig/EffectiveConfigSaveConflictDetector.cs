@@ -76,7 +76,7 @@ internal static class EffectiveConfigSaveConflictDetector
         try
         {
             var current = ReadManagedHostsEntries(change.ManagedHostsFilePath);
-            return ManagedHostsEntriesEqual(change.OldEntries, current)
+            return ManagedHostsDocumentComparer.DocumentsEqual(change.OldEntries, current)
                 ? EffectiveConfigSaveConflictCheck.Current
                 : new EffectiveConfigSaveConflictCheck(["managed hosts"], null);
         }
@@ -257,26 +257,6 @@ internal static class EffectiveConfigSaveConflictDetector
                 entries.Add(entry);
         }
         return entries;
-    }
-
-    private static bool ManagedHostsEntriesEqual(
-        IReadOnlyList<HostEntry> baseline,
-        IReadOnlyList<HostEntry> current)
-    {
-        if (baseline.Count != current.Count)
-            return false;
-
-        for (var index = 0; index < baseline.Count; index++)
-        {
-            if (!string.Equals(
-                    HostsFileLineParser.ToLine(baseline[index]),
-                    HostsFileLineParser.ToLine(current[index]),
-                    StringComparison.Ordinal))
-            {
-                return false;
-            }
-        }
-        return true;
     }
 }
 

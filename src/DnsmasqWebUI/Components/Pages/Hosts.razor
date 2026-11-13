@@ -5,6 +5,7 @@
 @using DnsmasqWebUI.Models.Dnsmasq.PageStates
 @using DnsmasqWebUI.Models.Hosts
 @using DnsmasqWebUI.Models.Ui
+@using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig
 @using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig.Abstractions
 @using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig.Metadata
 @using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Hosts.Abstractions
@@ -80,6 +81,44 @@ else if (_status != null)
     }
     else
     {
+        @if (ManagedHostsConflict)
+        {
+            <div class="alert alert-warning hosts-draft-conflict" role="alert">
+                <p class="mb-2">
+                    <strong>The managed hosts file changed outside this draft.</strong>
+                    Your draft is still available, but it is based on older disk contents.
+                    Saving will be blocked until you discard the Hosts draft and reload the current file.
+                </p>
+                @if (_discardHostsDraftFailed)
+                {
+                    <p class="mb-2">
+                        The current managed hosts file could not be read. Your Hosts draft and any
+                        row edit were kept. Retry when the file is available.
+                    </p>
+                }
+                <button type="button"
+                        class="btn btn-sm btn-outline-secondary"
+                        @onclick="DiscardHostsDraftAndReloadAsync"
+                        disabled="@_discardingHostsDraft">
+                    @if (_discardingHostsDraft)
+                    {
+                        <span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span>
+                        <span>Reading current hosts file…</span>
+                    }
+                    else
+                    {
+                        <span>Discard Hosts draft and reload</span>
+                    }
+                </button>
+                @if (_discardHostsDraftFailed)
+                {
+                    <button type="button"
+                            class="btn btn-sm btn-outline-secondary ms-2"
+                            @onclick="DiscardHostsDraftAndReloadAsync"
+                            disabled="@_discardingHostsDraft">Retry</button>
+                }
+            </div>
+        }
         @if (_status!.DnsmasqStatus == "inactive" || _status.DnsmasqStatus == "unknown")
         {
             <div class="alert alert-warning">Dnsmasq service appears to be <strong>@_status.DnsmasqStatus</strong>. Save will update the file but reload may fail until the service is fixed.</div>
@@ -518,6 +557,8 @@ else if (_status != null)
     private bool _loading = true;
     private bool _showingStaleData;
     private bool _refreshing;
+    private bool _discardingHostsDraft;
+    private bool _discardHostsDraftFailed;
     private readonly CancellationTokenSource _disposeCts = new();
     private CancellationTokenSource? _activeLoadCts;
     private bool _disposed;
@@ -551,6 +592,16 @@ else if (_status != null)
 
     private bool ManagedHostsDestinationChanged => Session.Draft.ManagedHostsDraft is { } draft &&
         !string.Equals(draft.ManagedHostsFilePath, _status?.ManagedHostsFilePath, StringComparison.Ordinal);
+
+    /// <summary>
+    /// True when the preserved draft baseline no longer matches the most recently loaded disk snapshot.
+    /// This uses only in-memory state so rendering never performs file I/O. The destination warning is
+    /// intentionally separate: when the managed path changes, its baseline belongs to another file.
+    /// </summary>
+    private bool ManagedHostsConflict =>
+        !ManagedHostsDestinationChanged &&
+        Session.Draft.ManagedHostsDraft is { } draft &&
+        !ManagedHostsDocumentComparer.DocumentsEqual(draft.OldEntries, _baselineManagedEntries);
 
     private IReadOnlyList<HostEntry> CurrentManagedEntries =>
         !ManagedHostsDestinationChanged && Session.Draft.ManagedHostsDraft is { } draft
@@ -1384,7 +1435,14 @@ else if (_status != null)
         await LoadAsync();
     }
 
-    private async Task LoadAsync()
+    private async Task DiscardHostsDraftAndReloadAsync()
+    {
+        if (_discardingHostsDraft)
+            return;
+        await LoadAsync(discardHostsDraftOnSuccess: true);
+    }
+
+    private async Task LoadAsync(bool discardHostsDraftOnSuccess = false)
     {
         if (_disposed)
             return;
@@ -1394,8 +1452,21 @@ else if (_status != null)
         previous?.Cancel();
         var hadStatus = _status != null;
 
+        if (discardHostsDraftOnSuccess)
+        {
+            _discardingHostsDraft = true;
+            _discardHostsDraftFailed = false;
+        }
+        else
+        {
+            // A normal read supersedes any pending discard read; never let that older
+            // read clear the draft after it has lost ownership of the page state.
+            _discardingHostsDraft = false;
+            _discardHostsDraftFailed = false;
+        }
+
         _loading = true;
-        _refreshing = hadStatus;
+        _refreshing = hadStatus && !discardHostsDraftOnSuccess;
         _error = null;
         _loadFailed = false;
         _showingStaleData = false;
@@ -1441,6 +1512,19 @@ else if (_status != null)
 
             if (!IsCurrentLoad(request))
                 return;
+
+            // Only clear Hosts-owned local editor work after the complete replacement snapshot
+            // has been read by this request. Unrelated staged DNS/DHCP changes stay in the draft.
+            if (discardHostsDraftOnSuccess)
+            {
+                CancelEdit();
+                _showInvalidHostEditModal = false;
+                _showHostFieldValidation = false;
+                _selectedManagedRowIds.Clear();
+                _selectionAnchorRowId = null;
+                Session.Draft.RevertManagedHostsDraft();
+            }
+
             _status = nextStatus;
             _baselineManagedEntries = nextManagedEntries;
             _hostSources = nextSources;
@@ -1469,11 +1553,19 @@ else if (_status != null)
         {
             if (IsCurrentLoad(request))
             {
-                _loadFailed = true;
-                _showingStaleData = hadStatus;
-                _error = hadStatus
-                    ? $"Could not refresh Hosts configuration. Showing previously loaded data. Try again. {ex.Message}"
-                    : $"Could not load Hosts configuration. Try again. {ex.Message}";
+                if (discardHostsDraftOnSuccess)
+                {
+                    // Retain the Hosts draft and inline edit fields so the user can retry.
+                    _discardHostsDraftFailed = true;
+                }
+                else
+                {
+                    _loadFailed = true;
+                    _showingStaleData = hadStatus;
+                    _error = hadStatus
+                        ? $"Could not refresh Hosts configuration. Showing previously loaded data. Try again. {ex.Message}"
+                        : $"Could not load Hosts configuration. Try again. {ex.Message}";
+                }
             }
         }
         finally
@@ -1484,6 +1576,7 @@ else if (_status != null)
                 _activeLoadCts = null;
                 _loading = false;
                 _refreshing = false;
+                _discardingHostsDraft = false;
                 if (!_disposed)
                     await InvokeAsync(StateHasChanged);
             }

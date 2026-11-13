@@ -47,6 +47,8 @@ This uses a separate Compose project and a fresh temporary mount, so it does not
 
 For temporary interactive testing, run `./scripts/smoke-test-harness.sh --dnsmasq-version 2.93 --keep`. It prints the UI's loopback URL and an exact `scripts/cleanup-test-harness.sh MOUNT PROJECT` command. Use that command to remove its containers, external bridge, image tag and private temporary files; shared image layers/build cache remain. Do not run the ordinary harness's `--tidy` to clean up an isolated project.
 
+Keep the printed project and mount identities. Cleanup must still discover and remove owned Docker resources if the mount or generated Compose file has disappeared. Ambiguous ownership, foreign network endpoints, and Docker errors are failures, not evidence that a resource is absent. Preserve any wanted test edits before replacing a retained fixture; `/tmp` contents are disposable.
+
 ### Browser acceptance
 
 ```bash
@@ -54,6 +56,8 @@ For temporary interactive testing, run `./scripts/smoke-test-harness.sh --dnsmas
 ```
 
 The standalone Playwright project is intentionally outside the normal solution test run. The runner owns a unique `/tmp/dnsmasq-webui-smoke.*` mount and Compose project, rejects `TESTDATA_MOUNT`, tests direct and authenticated `/dns/` proxy paths, and preserves diagnostics in `artifacts/browser/`.
+
+Acceptance evidence must identify the actual source commit/tree and before/after cleanliness. A focused filter is development evidence, not a full acceptance run. Preserve earlier reports and their limitations when superseding them; a later reconstruction cannot prove the original environment or change the chronology of retrospective regressions.
 
 ### Stop the harness
 
@@ -103,7 +107,26 @@ Build only: `dotnet build`. Verify checked-in dependency locks with `dotnet rest
 
 Delivery regressions: `./scripts/test-shell.sh` (temporary files and mocked service commands only).
 
+Real Docker cleanup acceptance is opt-in: `./scripts/test-cleanup-test-harness-docker.sh`.
+Real systemd acceptance uses the disposable VM documented in
+[`testdata/installer-systemd/README.md`](testdata/installer-systemd/README.md).
+Never run `scripts/test-install-systemd.sh` on the workstation; its systemd/DNS
+operations belong only to that marked guest. Keep genuine-binary/systemd evidence
+distinct from mocked service-command tests, and record any unavailable checks explicitly.
+
+Validation-process uncertainty is part of the transaction contract. Unconfirmed cleanup or an exception without a trustworthy completion result must block the singleton coordinator, still attempt all file restoration with a fresh bounded token, and suppress recovery apply commands. Confirmed validator cleanup permits subsequent corrected work even after timeout or cancellation. Preserve the stricter existing apply-command policy. UI recovery messages must distinguish restored files from unresolved process state.
+
+The Hosts conflict notice and save-time conflict check share the same pure document comparison. Refresh must retain the first draft baseline. Scoped Hosts discard first obtains a successful replacement read, then clears only Hosts work while retaining other staged changes.
+
 CI includes pinned 2.91/2.93, explicit DNSSEC/nftset capabilities, and distro minimum-version enforcement. A manual workflow run additionally resolves latest upstream. Branch, PR and release workflows share package checks for all four release RIDs, including pinned framework versions and the side-effect-free `--version` command on matching native Docker hosts. Release publication waits for those checks.
+
+`scripts/record-verification-context.sh --artifacts DIR --check NAME -- COMMAND ...`
+records source and command provenance while preserving the command's exit status. The
+browser runner already wraps individual test runs; do not wrap it again. The manual
+release-readiness workflow has no publication job and can deliberately fail the shared
+validation prerequisite to demonstrate a skipped gate. Adding or locally checking this
+workflow does not establish that it has run remotely; keep GitHub write authorization
+and release publication separate from local acceptance.
 
 ## Test data
 

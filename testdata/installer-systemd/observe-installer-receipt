@@ -1,0 +1,43 @@
+#!/bin/sh
+# ExecStartPost observer for the successful upgrade cases.
+#
+# This process is read-only with respect to the installer probe. It never
+# creates or changes token/ready. It records the genuine token and the genuine
+# application receipt together with systemd's MainPID so the acceptance test can
+# prove the receipt belonged to the real Type=exec service process. It exits 0
+# on timeout so a missing receipt is reported by the test, not by systemd start.
+set -eu
+probe=/opt/dnsmasq-webui/.dnsmasq-webui-startup
+out=/var/lib/dnsmasq-webui-receipt-observation
+
+[ -d "$probe" ] || exit 0
+[ -f "$probe/token" ] || exit 0
+
+mkdir -p "$out"
+chmod 0700 "$out"
+token=$(cat "$probe/token")
+start_pid=$(systemctl show dnsmasq-webui.service -p MainPID --value 2>/dev/null || true)
+printf '%s\n' "$token" > "$out/token"
+printf '%s\n' "$start_pid" > "$out/main_pid_at_start"
+systemctl show dnsmasq-webui.service \
+  -p ActiveState,SubState,MainPID,Type,ExecStart 2>/dev/null > "$out/systemctl-show-start.txt" || true
+
+i=0
+while [ "$i" -lt 200 ]; do
+  if [ -f "$probe/ready" ]; then
+    if cp "$probe/ready" "$out/ready" 2>/dev/null; then
+      chmod 0600 "$out/ready"
+      ready_pid=$(systemctl show dnsmasq-webui.service -p MainPID --value 2>/dev/null || true)
+      printf '%s\n' "$ready_pid" > "$out/main_pid_at_ready"
+      systemctl show dnsmasq-webui.service \
+        -p ActiveState,SubState,MainPID,Type,ExecStart 2>/dev/null > "$out/systemctl-show-ready.txt" || true
+    else
+      printf 'ready disappeared before observation\n' > "$out/race"
+    fi
+    exit 0
+  fi
+  i=$((i + 1))
+  sleep 0.1
+done
+printf 'timed out waiting for genuine ready receipt\n' > "$out/timeout"
+exit 0

@@ -80,10 +80,7 @@ public class HostsFileLineParserTests
         var e = HostsFileLineParser.ParseLine(line, 1);
         Assert.NotNull(e);
         Assert.Equal(address, e.Address);
-        Assert.True(e.Names.Count >= 1);
-        Assert.Equal(canonical, e.Names[0]);
-        if (e.Names.Count >= 2)
-            Assert.Equal(alias, e.Names[1]);
+        Assert.Equal([canonical, alias], e.Names);
     }
 
     [Fact]
@@ -96,8 +93,7 @@ public class HostsFileLineParserTests
         var e = HostsFileLineParser.ParseLine(line, 1);
         Assert.NotNull(e);
         Assert.Equal(address, e.Address);
-        Assert.True(e.Names.Count >= 1);
-        Assert.Equal(name1, e.Names[0]);
+        Assert.Equal([name1, name2], e.Names);
     }
 
     [Fact]
@@ -109,8 +105,26 @@ public class HostsFileLineParserTests
         var e = HostsFileLineParser.ParseLine(line, 1);
         Assert.NotNull(e);
         Assert.Equal(address, e.Address);
-        Assert.True(e.Names.Count >= 1);
-        Assert.Equal(name1, e.Names[0]);
+        Assert.Equal([name1, "ip6-localhost", "ip6-loopback"], e.Names);
+    }
+
+    [Fact]
+    public void ParseLine_TabSeparatedAliases_ParsesAllNames()
+    {
+        var e = HostsFileLineParser.ParseLine("192.0.2.1\tcanonical.example\talias-one\talias-two", 1);
+
+        Assert.NotNull(e);
+        Assert.Equal(["canonical.example", "alias-one", "alias-two"], e.Names);
+    }
+
+    [Fact]
+    public void ParseLine_InlineCommentAfterAliases_ParsesAllNamesAndComment()
+    {
+        var e = HostsFileLineParser.ParseLine("192.0.2.1 canonical.example alias-one alias-two # edge node", 1);
+
+        Assert.NotNull(e);
+        Assert.Equal(["canonical.example", "alias-one", "alias-two"], e.Names);
+        Assert.Equal("edge node", e.InlineComment);
     }
 
     [Fact]
@@ -150,6 +164,17 @@ public class HostsFileLineParserTests
         Assert.NotNull(e);
         var back = HostsFileLineParser.ToLine(e!);
         Assert.Equal(line, back);
+    }
+
+    [Fact]
+    public void ToLine_WithAliasesAndInlineComment_RoundTripsEveryName()
+    {
+        var line = "192.168.0.5 router edge gateway # edge gateway";
+        var e = HostsFileLineParser.ParseLine(line, 1);
+
+        Assert.NotNull(e);
+        Assert.Equal(["router", "edge", "gateway"], e.Names);
+        Assert.Equal(line, HostsFileLineParser.ToLine(e));
     }
 
     [Fact]
@@ -236,7 +261,7 @@ public class HostsFileLineParserTests
         Assert.Single(dataEntries[1]!.Names);
         Assert.Equal("localhost", dataEntries[1]!.Names[0]);
         Assert.Equal("192.168.1.1", dataEntries[2]!.Address);
-        Assert.Single(dataEntries[2]!.Names);
+        Assert.Equal(["router", "gateway"], dataEntries[2]!.Names);
         Assert.Equal("router", dataEntries[2]!.Names[0]);
         Assert.Equal("192.168.1.10", dataEntries[3]!.Address);
         Assert.Single(dataEntries[3]!.Names);

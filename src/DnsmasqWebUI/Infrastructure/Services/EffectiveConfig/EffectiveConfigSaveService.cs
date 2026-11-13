@@ -17,6 +17,10 @@ namespace DnsmasqWebUI.Infrastructure.Services.EffectiveConfig;
 
 public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
 {
+    private const string ValidationCompletionUncertainReason =
+        "DNS validation completion could not be confirmed. DNS operations are blocked until an operator " +
+        "checks the daemon and any validation process, then restarts the UI.";
+
     private readonly IDnsmasqConfigSetService _configSetService;
     private readonly IDnsmasqConfigService _configService;
     private readonly IConfigSetCache _configSetCache;
@@ -250,6 +254,7 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
         catch (Exception ex)
         {
             _logger.LogError(ex, "Validation could not complete after files were written");
+            _operationCoordinator?.BlockFurtherOperations(ValidationCompletionUncertainReason);
             var rollback = await RestoreOriginalTargetsAsync(originalTargets);
             _configSetCache.Invalidate();
             _hostsCache?.Invalidate();
@@ -266,20 +271,34 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
                 RestartStdErr: null,
                 ErrorCode: EffectiveConfigSaveResult.ErrorCodes.ValidateFailed,
                 UserMessage: rollback.Success
-                    ? "Validation could not complete. Changes were restored automatically."
-                    : $"Validation could not complete and automatic rollback also failed: {rollback.Error}")
+                    ? "Validation could not complete safely. Changes were restored automatically, but manual recovery is required before another operation."
+                    : $"Validation could not complete safely and automatic rollback also failed: {rollback.Error}")
             {
                 RolledBack = rollback.Success,
-                PreviousDaemonStateRecovered = rollback.Success,
-                ManualRecoveryRequired = !rollback.Success
+                PreviousDaemonStateRecovered = false,
+                ManualRecoveryRequired = true,
+                ValidationCancelled = ex is OperationCanceledException,
+                ValidationCleanupCompleted = false
             };
         }
-        if (!validateResult.Success)
+
+        var validationCleanupConfirmed = validateResult.CleanupCompleted;
+        if (!validationCleanupConfirmed)
+        {
+            _logger.LogError(
+                "Changes were saved but validation did not reach a trustworthy process-completion boundary; blocking further DNS operations");
+            _operationCoordinator?.BlockFurtherOperations(ValidationCompletionUncertainReason);
+        }
+
+        if (!validateResult.Success || !validationCleanupConfirmed ||
+            validateResult.TimedOut || validateResult.Cancelled)
         {
             _logger.LogWarning("Changes saved but validation failed: exit {ExitCode}, stderr: {Stderr}", validateResult.ExitCode, validateResult.StdErr);
             var rollback = await RestoreOriginalTargetsAsync(originalTargets);
             _configSetCache.Invalidate();
             _hostsCache?.Invalidate();
+
+            var automaticRecoverySucceeded = rollback.Success && validationCleanupConfirmed;
             return new EffectiveConfigSaveResult(
                 backups,
                 Saved: !rollback.Success,
@@ -292,13 +311,20 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
                 RestartStdOut: null,
                 RestartStdErr: null,
                 ErrorCode: EffectiveConfigSaveResult.ErrorCodes.ValidateFailed,
-                UserMessage: rollback.Success
-                    ? "Validation failed. Changes were restored automatically; your draft is still available to correct."
-                    : $"Saved, but validation failed and automatic rollback also failed: {rollback.Error}")
+                UserMessage: validationCleanupConfirmed
+                    ? rollback.Success
+                        ? "Validation failed. Changes were restored automatically; your draft is still available to correct."
+                        : $"Saved, but validation failed and automatic rollback also failed: {rollback.Error}"
+                    : rollback.Success
+                        ? "Validation process cleanup could not be confirmed. Changes were restored automatically, but manual recovery is required before another operation."
+                        : $"Validation process cleanup could not be confirmed and automatic rollback also failed: {rollback.Error}")
             {
                 RolledBack = rollback.Success,
-                PreviousDaemonStateRecovered = rollback.Success,
-                ManualRecoveryRequired = !rollback.Success
+                PreviousDaemonStateRecovered = automaticRecoverySucceeded,
+                ManualRecoveryRequired = !automaticRecoverySucceeded,
+                ValidationTimedOut = validateResult.TimedOut,
+                ValidationCancelled = validateResult.Cancelled,
+                ValidationCleanupCompleted = validateResult.CleanupCompleted
             };
         }
 
@@ -340,7 +366,10 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
             {
                 RolledBack = rollback.Success,
                 PreviousDaemonStateRecovered = fullyRecovered,
-                ManualRecoveryRequired = !fullyRecovered
+                ManualRecoveryRequired = !fullyRecovered,
+                ValidationTimedOut = validateResult.TimedOut,
+                ValidationCancelled = validateResult.Cancelled,
+                ValidationCleanupCompleted = validateResult.CleanupCompleted
             };
         }
 
@@ -360,7 +389,10 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
                 ? "Saved, validated, and dnsmasq restarted."
                 : "Saved, validated, and dnsmasq reloaded.")
         {
-            Reloaded = !applyWithRestart
+            Reloaded = !applyWithRestart,
+            ValidationTimedOut = validateResult.TimedOut,
+            ValidationCancelled = validateResult.Cancelled,
+            ValidationCleanupCompleted = validateResult.CleanupCompleted
         };
     }
 
@@ -492,27 +524,49 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
         }
         catch (Exception ex)
         {
+            _operationCoordinator?.BlockFurtherOperations(ValidationCompletionUncertainReason);
             var rollback = await RestoreOriginalTargetsAsync(currentTargets);
             return new EffectiveConfigRestoreResult(false, false, -1, ex.Message,
                 rollback.Success
-                    ? "The backup could not be validated; the state immediately before restore was recovered."
-                    : $"The backup could not be validated and the pre-restore state could not be fully recovered: {rollback.Error}")
+                    ? "Validation could not complete safely. The state immediately before restore was recovered, but manual recovery is required before another operation."
+                    : $"Validation could not complete safely and the pre-restore state could not be fully recovered: {rollback.Error}")
             {
                 RolledBack = rollback.Success,
-                ManualRecoveryRequired = !rollback.Success
+                PreviousDaemonStateRecovered = false,
+                ManualRecoveryRequired = true,
+                ValidationCancelled = ex is OperationCanceledException,
+                ValidationCleanupCompleted = false
             };
         }
 
-        if (!validation.Success)
+        var validationCleanupConfirmed = validation.CleanupCompleted;
+        if (!validationCleanupConfirmed)
+        {
+            _logger.LogError(
+                "Restored files were validated without a trustworthy process-completion boundary; blocking further DNS operations");
+            _operationCoordinator?.BlockFurtherOperations(ValidationCompletionUncertainReason);
+        }
+
+        if (!validation.Success || !validationCleanupConfirmed ||
+            validation.TimedOut || validation.Cancelled)
         {
             var rollback = await RestoreOriginalTargetsAsync(currentTargets);
+            var automaticRecoverySucceeded = rollback.Success && validationCleanupConfirmed;
             return new EffectiveConfigRestoreResult(false, false, validation.ExitCode, validation.StdErr,
-                rollback.Success
-                    ? "The backup failed validation; the state immediately before restore was recovered."
-                    : $"The backup failed validation and the pre-restore state could not be fully recovered: {rollback.Error}")
+                validationCleanupConfirmed
+                    ? rollback.Success
+                        ? "The backup failed validation; the state immediately before restore was recovered."
+                        : $"The backup failed validation and the pre-restore state could not be fully recovered: {rollback.Error}"
+                    : rollback.Success
+                        ? "Validation process cleanup could not be confirmed. The state immediately before restore was recovered, but manual recovery is required before another operation."
+                        : $"Validation process cleanup could not be confirmed and the pre-restore state could not be fully recovered: {rollback.Error}")
             {
                 RolledBack = rollback.Success,
-                ManualRecoveryRequired = !rollback.Success
+                PreviousDaemonStateRecovered = automaticRecoverySucceeded,
+                ManualRecoveryRequired = !automaticRecoverySucceeded,
+                ValidationTimedOut = validation.TimedOut,
+                ValidationCancelled = validation.Cancelled,
+                ValidationCleanupCompleted = validation.CleanupCompleted
             };
         }
 
@@ -540,7 +594,11 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
                     : $"Dnsmasq {restoreOperation} failed and recovery needs attention.")
             {
                 RolledBack = rollback.Success,
-                ManualRecoveryRequired = !recovered
+                PreviousDaemonStateRecovered = recovered,
+                ManualRecoveryRequired = !recovered,
+                ValidationTimedOut = validation.TimedOut,
+                ValidationCancelled = validation.Cancelled,
+                ValidationCleanupCompleted = validation.CleanupCompleted
             };
         }
 
@@ -555,7 +613,10 @@ public sealed class EffectiveConfigSaveService : IEffectiveConfigSaveService
                     : "Backups restored, validated, and dnsmasq reloaded."
                 : $"Backups restored, but the dnsmasq {restoreOperation} command failed.")
         {
-            Reloaded = !restoreWithRestart && applyResult.Success
+            Reloaded = !restoreWithRestart && applyResult.Success,
+            ValidationTimedOut = validation.TimedOut,
+            ValidationCancelled = validation.Cancelled,
+            ValidationCleanupCompleted = validation.CleanupCompleted
         };
     }
 

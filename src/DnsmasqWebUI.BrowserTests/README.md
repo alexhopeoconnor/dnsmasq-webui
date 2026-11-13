@@ -56,7 +56,8 @@ fixture:
 The workflows cover managed Hosts create/edit/delete with real DNS queries;
 managed `host-record` configuration save/restart with real DNS queries; MX
 defaults; a cross-page DNS + DHCP + Hosts staged save; stale draft rejection
-after a true external file edit and refresh; a forced apply failure whose
+after a true external file edit and refresh, including the visible conflict before Save
+and scoped discard adopting current disk content; a forced apply failure whose
 automatic rollback restores the previous live DNS answer; every advanced-record
 template through the selector and keyboard; navigation-loss warning; and
 proxy path-base assets and navigation.

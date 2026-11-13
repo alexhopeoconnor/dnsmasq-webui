@@ -215,7 +215,13 @@ fi
 
 # Let Docker reserve an unused subnet instead of competing with the normal
 # harness's fixed network. Only the disposable fixture copy is rewritten.
-docker network create "$NETWORK_NAME" >/dev/null
+# Ownership labels let the cleanup script verify this external network without
+# trusting a retained Compose file.
+docker network create \
+  --label io.dnsmasq-webui.harness=smoke \
+  --label "io.dnsmasq-webui.project=$PROJECT_NAME" \
+  --label "io.dnsmasq-webui.mount=$MOUNT_DIR" \
+  "$NETWORK_NAME" >/dev/null
 NETWORK_CREATED=true
 subnet="$(docker network inspect "$NETWORK_NAME" | jq -er '.[0].IPAM.Config[] | select(.Subnet | contains(":") | not) | .Subnet')"
 network_address="${subnet%/*}"
@@ -233,8 +239,21 @@ base_config="$MOUNT_DIR/compose.base.json"
 smoke_config="$MOUNT_DIR/compose.smoke.json"
 TESTDATA_MOUNT="$MOUNT_DIR" DNSMASQ_VERSION="$DNSMASQ_VERSION" DNSMASQ_FEATURES="$DNSMASQ_FEATURES" DNSMASQ_WEBUI_TEST_UMASK="$APP_UMASK" DNSMASQ_WEBUI_TEST_PATH_BASE="$TEST_PATH_BASE" DNSMASQ_WEBUI_TEST_ENVIRONMENT="$TEST_ENVIRONMENT" DNSMASQ_WEBUI_BROWSER_STATUS_FAULT_MARKER="$BROWSER_STATUS_FAULT_MARKER" \
   docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" config --format json > "$base_config"
-jq --arg network "$NETWORK_NAME" --arg address "$DNS_ADDRESS" '
+jq --arg network "$NETWORK_NAME" --arg address "$DNS_ADDRESS" \
+  --arg image "$PROJECT_NAME-app" --arg project "$PROJECT_NAME" --arg mount "$MOUNT_DIR" '
   .networks.testnet = {name: $network, external: true} |
+  .services.app.image = $image |
+  .services.app.build = ((.services.app.build // {}) |
+    .labels = ((.labels // {}) + {
+      "io.dnsmasq-webui.harness": "smoke",
+      "io.dnsmasq-webui.project": $project,
+      "io.dnsmasq-webui.mount": $mount
+    })) |
+  .services.app.labels = ((.services.app.labels // {}) + {
+    "io.dnsmasq-webui.harness": "smoke",
+    "io.dnsmasq-webui.project": $project,
+    "io.dnsmasq-webui.mount": $mount
+  }) |
   .services.app.networks.testnet.ipv4_address = $address |
   .services.app.ports = [{target: 8080, published: "0", host_ip: "127.0.0.1", protocol: "tcp"}]
 ' "$base_config" > "$smoke_config"

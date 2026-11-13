@@ -2,7 +2,12 @@ using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Apply;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Apply.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Reload;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Reload.Abstractions;
+using DnsmasqWebUI.Infrastructure.Services.Common.Process.Abstractions;
+using DnsmasqWebUI.Models.Config;
+using DnsmasqWebUI.Models.Contracts;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 
 namespace DnsmasqWebUI.Tests.Services.Dnsmasq.Apply;
 
@@ -128,6 +133,53 @@ public sealed class DnsmasqOperationCoordinatorTests
 
         executor.ReleaseFirst.SetResult();
         Assert.True((await first).Success);
+    }
+
+    [Fact]
+    public async Task BlockedCoordinator_RejectsReloadAndRestartFromIndependentScopesWithoutRunningCommands()
+    {
+        using var coordinator = new DnsmasqOperationCoordinator();
+        coordinator.BlockFurtherOperations("validation cleanup could not be confirmed");
+        var runner = new RecordingProcessRunner();
+        var options = Options.Create(new DnsmasqOptions
+        {
+            RestartCommand = "restart dnsmasq",
+            ReloadCommand = "reload dnsmasq"
+        });
+        var first = new ReloadService(
+            coordinator,
+            new DnsmasqApplyCommandExecutor(
+                runner, options, NullLogger<DnsmasqApplyCommandExecutor>.Instance, coordinator));
+        var second = new ReloadService(
+            coordinator,
+            new DnsmasqApplyCommandExecutor(
+                runner, options, NullLogger<DnsmasqApplyCommandExecutor>.Instance, coordinator));
+
+        var reload = await first.ReloadAsync();
+        var restart = await second.RestartAsync();
+
+        Assert.False(reload.Success);
+        Assert.False(restart.Success);
+        Assert.False(reload.CleanupCompleted);
+        Assert.False(restart.CleanupCompleted);
+        Assert.Empty(runner.Commands);
+    }
+
+    private sealed class RecordingProcessRunner : IProcessRunner
+    {
+        public List<string?> Commands { get; } = [];
+
+        public Task<ProcessRunResult> RunAsync(string? command, TimeSpan timeout, CancellationToken ct = default)
+        {
+            Commands.Add(command);
+            return Task.FromResult(new ProcessRunResult(0, "", "", false));
+        }
+
+        public Task<ProcessRunResult> RunAsync(string? command, TimeSpan timeout, int? maxOutputChars, CancellationToken ct = default) =>
+            RunAsync(command, timeout, ct);
+
+        public Task<IProcessHandle> StartAsync(string command, int? maxOutputChars = null, CancellationToken ct = default) =>
+            throw new NotSupportedException();
     }
 
     private sealed class BlockingApplyExecutor : IDnsmasqApplyCommandExecutor

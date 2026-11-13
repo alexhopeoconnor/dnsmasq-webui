@@ -22,6 +22,10 @@ namespace DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config;
 /// </summary>
 public class EnsureManagedConfigHostedService : IApplicationHostedService
 {
+    private const string ValidationCompletionUncertainReason =
+        "DNS validation completion could not be confirmed during startup. DNS operations are blocked until an " +
+        "operator checks the daemon and any validation process, then restarts the UI.";
+
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<EnsureManagedConfigHostedService> _logger;
     private readonly DnsmasqOptions _options;
@@ -57,6 +61,7 @@ public class EnsureManagedConfigHostedService : IApplicationHostedService
         var configService = services.GetRequiredService<IDnsmasqConfigService>();
         var configSetCache = services.GetRequiredService<IConfigSetCache>();
         var validationService = services.GetService<IConfigValidationService>();
+        var operationCoordinator = services.GetService<IDnsmasqOperationCoordinator>();
         var rawApply = services.GetService<IDnsmasqApplyCommandExecutor>();
         var legacyReload = services.GetService<IReloadService>();
 
@@ -132,6 +137,7 @@ public class EnsureManagedConfigHostedService : IApplicationHostedService
 
         var mutated = false;
         var applyCanRetrySafely = true;
+        var validationCompletionUnsafe = false;
         try
         {
             if (mainConfigChanged)
@@ -164,10 +170,40 @@ public class EnsureManagedConfigHostedService : IApplicationHostedService
 
             if (validationService != null)
             {
-                var validation = await validationService.ValidateAsync(ct);
-                if (!validation.Success)
+                ConfigValidationResult validation;
+                try
+                {
+                    validation = await validationService.ValidateAsync(ct);
+                }
+                catch (Exception ex)
+                {
+                    // Validation threw with no trustworthy completion boundary. Block before
+                    // releasing the coordinator gate, restore the snapshots, and never launch a
+                    // recovery restart that could overlap an unknown validation process.
+                    validationCompletionUnsafe = true;
+                    applyCanRetrySafely = false;
+                    operationCoordinator?.BlockFurtherOperations(ValidationCompletionUncertainReason);
                     throw new InvalidOperationException(
-                        $"Managed overlay failed validation (exit {validation.ExitCode}): {validation.StdErr}");
+                        "Managed overlay validation could not complete safely. " +
+                        "Files will be restored, but the daemon state requires manual recovery.",
+                        ex);
+                }
+
+                if (!validation.Success || !validation.CleanupCompleted ||
+                    validation.TimedOut || validation.Cancelled)
+                {
+                    if (!validation.CleanupCompleted)
+                    {
+                        validationCompletionUnsafe = true;
+                        applyCanRetrySafely = false;
+                        operationCoordinator?.BlockFurtherOperations(ValidationCompletionUncertainReason);
+                    }
+
+                    throw new InvalidOperationException(
+                        !validation.CleanupCompleted
+                            ? $"Managed overlay validation cleanup could not be confirmed (exit {validation.ExitCode}): {validation.StdErr}"
+                            : $"Managed overlay failed validation (exit {validation.ExitCode}): {validation.StdErr}");
+                }
             }
 
             // Until apply returns a definite completion result, a recovery restart could overlap it.
@@ -195,9 +231,11 @@ public class EnsureManagedConfigHostedService : IApplicationHostedService
                 rollbackRestart = await RestartForRecoveryAsync(rawApply, legacyReload);
             var recoveryDetail = !rollback.Success
                 ? $"File recovery failed: {rollback.Error}"
-                : rollbackRestart is not { Success: true }
-                    ? $"Files were recovered, but the daemon state requires manual recovery: {rollbackRestart?.StdErr ?? "Apply completion could not be confirmed; recovery restart was not attempted."}"
-                    : "The startup files and prior daemon state were recovered.";
+                : validationCompletionUnsafe
+                    ? "Files were restored, but validation completion could not be confirmed; manual recovery is required."
+                    : rollbackRestart is not { Success: true }
+                        ? $"Files were recovered, but the daemon state requires manual recovery: {rollbackRestart?.StdErr ?? "Apply completion could not be confirmed; recovery restart was not attempted."}"
+                        : "The startup files and prior daemon state were recovered.";
 
             throw new InvalidOperationException(
                 "Managed dnsmasq overlay startup failed. " + recoveryDetail + " " + ex.Message,

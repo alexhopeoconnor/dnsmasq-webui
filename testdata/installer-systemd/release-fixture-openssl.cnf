@@ -1,0 +1,17 @@
+[req]
+distinguished_name = req_dn
+x509_extensions = server_ext
+prompt = no
+
+[req_dn]
+CN = api.github.com
+
+[server_ext]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = @alt_names
+
+[alt_names]
+DNS.1 = api.github.com
+DNS.2 = fixture.invalid

@@ -274,17 +274,38 @@ public sealed class DnsmasqBrowserAcceptanceTests : BrowserScenarioTest
                 "DNSMASQ_WEBUI_BROWSER_EXTERNAL_EDIT_COMMAND");
 
             await Page.GetByTitle("Refresh host sources and effective configuration from disk").ClickAsync();
+            var conflict = Page.Locator(".hosts-draft-conflict");
+            await Expect(conflict).ToBeVisibleAsync();
+            await Expect(conflict).ToContainTextAsync("changed outside this draft");
+            var discard = conflict.GetByRole(
+                AriaRole.Button,
+                new() { Name = "Discard Hosts draft and reload", Exact = true });
+            await Expect(discard).ToBeVisibleAsync();
+
+            // The preserved draft remains editable, and the warning survives a further
+            // inline edit so the conflict cannot be mistaken for resolved.
             await SelectManagedHostAsync(host);
             await Page.GetByRole(AriaRole.Group, new() { Name = "Managed hosts row actions", Exact = true })
                 .GetByRole(AriaRole.Button, new() { Name = "Edit", Exact = true })
                 .ClickAsync();
             await FillCurrentHostEditorAsync("192.0.2.212", host);
             await CommitCurrentHostRowAsync();
+            await Expect(conflict).ToBeVisibleAsync();
 
             await OpenSaveDialogAsync();
             var saveDialog = Page.GetByRole(AriaRole.Dialog, new() { Name = "Save effective config changes", Exact = true });
             await saveDialog.GetByRole(AriaRole.Button, new() { Name = "Save", Exact = true }).ClickAsync();
             await saveDialog.GetByText("changed outside this draft").WaitForAsync();
+            await saveDialog.GetByRole(AriaRole.Button, new() { Name = "Continue editing", Exact = true }).ClickAsync();
+            await saveDialog.WaitForAsync(new LocatorWaitForOptions { State = WaitForSelectorState.Hidden });
+
+            // The explicit discard reads the replacement snapshot before clearing only the
+            // Hosts draft, then shows the external row now on disk.
+            await Expect(conflict).ToBeVisibleAsync();
+            await discard.ClickAsync();
+            await Expect(conflict).ToBeHiddenAsync();
+            await ManagedHostRows("browser-external-conflict.test").WaitForAsync();
+            Xunit.Assert.Equal(0, await ManagedHostRows(host).CountAsync());
         });
 
     [BrowserFact]

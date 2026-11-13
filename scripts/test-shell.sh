@@ -15,9 +15,9 @@ run_test_shell() {
 }
 
 for script in install.sh publish-self-contained.sh prepare-test-mount.sh smoke-test-harness.sh cleanup-test-harness.sh verify-publish.sh entrypoint.sh \
-  run-browser-tests.sh browser-dns-query.sh browser-arm-retry-fault.sh browser-arm-apply-failure.sh browser-manual-restore-fixture.sh; do
+  run-browser-tests.sh record-verification-context.sh browser-dns-query.sh browser-arm-retry-fault.sh browser-arm-apply-failure.sh browser-manual-restore-fixture.sh; do
   run_test_shell -n "$SCRIPT_DIR/$script"
 done
-for test in test-install-defaults.sh test-install-config.sh test-install-upgrade.sh test-prepare-test-mount.sh test-cleanup-test-harness.sh test-verify-publish.sh; do
+for test in test-install-defaults.sh test-install-config.sh test-install-upgrade.sh test-prepare-test-mount.sh test-cleanup-test-harness.sh test-verify-publish.sh test-verification-context.sh; do
   run_test_shell "$SCRIPT_DIR/$test"
 done

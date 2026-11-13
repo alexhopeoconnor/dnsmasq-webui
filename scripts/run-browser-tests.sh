@@ -8,6 +8,10 @@ set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+# The verification helper records the source checkout from the current directory. Run
+# from the repository root so evidence is attached to this checkout, and so a non-git
+# source tree is recorded as unavailable rather than failing an explicit source root.
+cd "$REPO_ROOT"
 SMOKE_SCRIPT="$SCRIPT_DIR/smoke-test-harness.sh"
 PROXY_COMPOSE="$REPO_ROOT/docker-compose.browser-proxy.yml"
 BROWSER_PROJECT_FILE="$REPO_ROOT/src/DnsmasqWebUI.BrowserTests/DnsmasqWebUI.BrowserTests.csproj"
@@ -16,6 +20,7 @@ BROWSER_DNS_QUERY="$SCRIPT_DIR/browser-dns-query.sh"
 BROWSER_RETRY_FAULT="$SCRIPT_DIR/browser-arm-retry-fault.sh"
 BROWSER_APPLY_FAILURE="$SCRIPT_DIR/browser-arm-apply-failure.sh"
 BROWSER_MANUAL_RESTORE="$SCRIPT_DIR/browser-manual-restore-fixture.sh"
+VERIFICATION_HELPER="$SCRIPT_DIR/record-verification-context.sh"
 ARTIFACT_ROOT=${DNSMASQ_WEBUI_BROWSER_ARTIFACTS:-"$REPO_ROOT/artifacts/browser"}
 # Browser tests run from their build output directory. Normalize a caller-provided relative
 # artifact path before forwarding it so traces stay with the harness evidence rather than
@@ -239,7 +244,13 @@ run_suite() {
   DNSMASQ_WEBUI_BROWSER_EXPECTED_PATH_BASE="$expected_path_base" \
   DNSMASQ_WEBUI_BROWSER_HTTP_USERNAME="$http_username" \
   DNSMASQ_WEBUI_BROWSER_HTTP_PASSWORD="$http_password" \
-  dotnet test "$@"
+  "$VERIFICATION_HELPER" \
+    --artifacts "$mode_artifacts/verification" \
+    --check "browser-$mode" \
+    --label "browser acceptance $mode" \
+    --output "$mode_artifacts/browser-$mode.trx" \
+    --output "$mode_artifacts/browser" \
+    -- dotnet test "$@"
 }
 
 start_proxy() {
@@ -317,6 +328,7 @@ require_command sed
 [ -x "$BROWSER_DNS_QUERY" ] || fail "missing isolated DNS probe: $BROWSER_DNS_QUERY"
 [ -x "$BROWSER_RETRY_FAULT" ] || fail "missing isolated Retry fault control: $BROWSER_RETRY_FAULT"
 [ -x "$BROWSER_APPLY_FAILURE" ] || fail "missing isolated apply-failure control: $BROWSER_APPLY_FAILURE"
+[ -x "$VERIFICATION_HELPER" ] || fail "missing verification evidence helper: $VERIFICATION_HELPER"
 [ -f "$PROXY_COMPOSE" ] || fail "missing proxy fixture: $PROXY_COMPOSE"
 
 mkdir -p "$ARTIFACT_ROOT"

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Test-only privileged helper for hosts-only reloads. See restart-dnsmasq-fixture.
+set -eu
+exec systemctl reload dnsmasq-fixture.service

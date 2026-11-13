@@ -120,7 +120,20 @@ internal sealed class PageInteractionTestContext : BunitContext
     internal sealed class StubHostsClient : IHostsClient
     {
         public IReadOnlyList<HostEntry> Entries { get; set; } = [];
-        public Task<IReadOnlyList<HostEntry>> GetHostsAsync(CancellationToken ct = default) => Task.FromResult(Entries);
+        public Exception? Failure { get; set; }
+        public Func<CancellationToken, Task<IReadOnlyList<HostEntry>>>? Handler { get; set; }
+        public int GetHostsCalls { get; private set; }
+
+        public Task<IReadOnlyList<HostEntry>> GetHostsAsync(CancellationToken ct = default)
+        {
+            GetHostsCalls++;
+            if (Handler is not null)
+                return Handler(ct);
+            return Failure is null
+                ? Task.FromResult(Entries)
+                : Task.FromException<IReadOnlyList<HostEntry>>(Failure);
+        }
+
         public Task<IReadOnlyList<ReadOnlyHostsFile>> GetReadOnlyHostsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<ReadOnlyHostsFile>>([]);
         public Task<IReadOnlyList<HostSource>> GetSourcesAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<HostSource>>([]);
         public Task<IReadOnlyList<HostsPageRow>> GetUnifiedRowsAsync(bool expandHosts, bool noHosts, string? managedHostsPath, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<HostsPageRow>>([]);

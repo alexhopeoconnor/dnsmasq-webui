@@ -1,0 +1,13 @@
+#!/bin/sh
+# ExecStartPre helper used only by the stale-receipt rejection case. It runs
+# with '+' (full privileges) before the application, writes a deliberately
+# stale token/PID receipt, and removes write permission from the probe
+# directory so a genuine application cannot replace it. The installer must
+# reject this marker and roll back; it is never used as success evidence.
+set -eu
+probe=/opt/dnsmasq-webui/.dnsmasq-webui-startup
+[ -d "$probe" ] || exit 0
+[ -f "$probe/token" ] || exit 0
+printf 'stale-token 999999\n' > "$probe/ready"
+chmod 000 "$probe/ready"
+chmod 500 "$probe"

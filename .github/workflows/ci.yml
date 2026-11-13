@@ -5,7 +5,45 @@ on:
     branches: ['**']
   pull_request:
   workflow_call:
+    inputs:
+      skip_package_gate:
+        # Reusable callers that run packages.yml themselves set this to skip the
+        # duplicate package pass. Direct branch, pull-request and dispatch runs keep it.
+        description: Skip the shared package gate (caller runs packages.yml itself)
+        required: false
+        type: boolean
+        default: false
+      simulate_validation_failure:
+        # Narrowly scoped exercise input. Release callers never set it; the manual
+        # readiness workflow uses it to prove a shared validation failure blocks its gate.
+        description: Deliberately fail the shared tests job (manual readiness exercise only)
+        required: false
+        type: boolean
+        default: false
+      discover_upstream:
+        # Manual readiness mirrors the release validation path, which does not resolve a
+        # moving latest upstream. Direct workflow_dispatch runs keep discovery enabled.
+        description: Resolve and exercise latest upstream (workflow_dispatch event only)
+        required: false
+        type: boolean
+        default: true
   workflow_dispatch:
+    inputs:
+      skip_package_gate:
+        description: Skip the shared package gate (default off)
+        required: false
+        type: boolean
+        default: false
+      discover_upstream:
+        description: Resolve and exercise latest upstream (default on)
+        required: false
+        type: boolean
+        default: true
+      simulate_validation_failure:
+        description: Deliberately fail the shared tests job (exercise only; default off)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,20 +52,35 @@ jobs:
   packages:
     # The tag workflow invokes this same package gate after validation. Normal
     # branches and pull requests exercise it too, before a release tag exists.
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    # A reusable caller that provides its own packages.yml job disables this copy.
+    # A missing input is not true, so normal push, pull-request and direct dispatch runs
+    # keep the gate; the release tag guard still skips it on a version tag.
+    if: ${{ inputs.skip_package_gate != true && !startsWith(github.ref, 'refs/tags/') }}
     uses: ./.github/workflows/packages.yml
 
   tests:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Deliberate shared-validation failure (manual readiness exercise only)
+        if: ${{ inputs.simulate_validation_failure == true }}
+        run: |
+          echo "::error::simulate_validation_failure=true deliberately fails this required shared tests job; the manual readiness gate must remain skipped and the run must stay red."
+          exit 1
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.404'
       - name: Restore locked dependencies
         run: dotnet restore DnsmasqWebUI.sln --locked-mode
-      - name: Test Release build
-        run: dotnet test DnsmasqWebUI.sln -c Release --no-restore --logger trx --results-directory artifacts/tests
+      - name: Test Release build with recorded verification context
+        run: |
+          ./scripts/record-verification-context.sh \
+            --artifacts artifacts/verification \
+            --check unit-tests \
+            --label 'Release unit tests' \
+            --source-root . \
+            --output artifacts/tests \
+            -- dotnet test DnsmasqWebUI.sln -c Release --no-restore --logger trx --results-directory artifacts/tests
       - name: Installer and harness regressions (dash and BusyBox ash)
         run: |
           sudo apt-get update
@@ -41,6 +94,12 @@ jobs:
         with:
           name: unit-test-results
           path: artifacts/tests
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unit-test-verification
+          path: artifacts/verification
           if-no-files-found: warn
 
   dns-smoke:
@@ -94,7 +153,7 @@ jobs:
   upstream-discovery:
     # Moving upstream is an explicit compatibility discovery run. Release gates
     # use the fixed regression versions above and record distro package reality.
-    if: github.event_name == 'workflow_dispatch'
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.discover_upstream }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

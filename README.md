@@ -37,9 +37,11 @@ dnsmasq-webui is designed as a **managed overlay**, not as a general-purpose edi
 - Safe last-wins settings can be overridden through the managed file; values that cannot be safely removed or negated remain protected.
 - Every save creates backups, validates dnsmasq, applies managed `.conf` changes with a full restart (or Hosts-only changes with a lightweight reload), and restores the previous managed files automatically if validation or apply fails.
 - Apply success is checked against the configured daemon status command. If an apply times out, is cancelled, or cannot confirm process cleanup, the app restores files without retrying the uncertain command. It reports **Manual recovery required** and blocks further mutations until an operator checks the command and daemon state and restarts the UI. This prevents an automatic recovery attempt from overlapping work still running in dnsmasq or a service manager.
+- Validation also preserves process completion information. If the validator's cleanup cannot be confirmed, or execution throws without a trustworthy completion result, the current operation still attempts file restoration but blocks later DNS mutations. Startup restores its snapshots and fails without issuing a recovery restart. Check the reported process and daemon state before restarting the UI; restored files alone do not establish that a process has stopped. An ordinary validation error, timeout, or cancellation with confirmed cleanup allows corrected subsequent work.
 - Managed writes replace only regular, singly linked files. Existing owner, group, mode, ACLs and supported security labels are retained; new managed Hosts files are explicitly `0644` even under a restrictive umask. Symlinks, nonregular files, multiply linked files, and unsupported integrity/capability labels fail before replacement.
 - The Hosts page shows managed, system, `addn-hosts`, and `hostsdir` sources separately. Refresh before editing if an external tool also writes these files.
 - Refresh preserves a draft's original baseline. If the source changes externally, save refuses the stale draft until you explicitly discard/reload it; refresh never silently rebases an edit.
+- After a successful Hosts refresh, an external managed-file change is shown immediately. **Discard Hosts draft and reload** adopts a successfully read disk snapshot and discards only Hosts work; staged DNS and DHCP changes remain. A failed reload retains the Hosts draft and offers Retry.
 - Shared staged changes survive internal navigation. Page-local unfinished input is separately tracked and prompts before navigation or refresh would discard it.
 - The legacy raw managed-config API (`/api/config/managed`) is retired and returns HTTP 410. It is not a supported automation boundary; use the Effective Config and Hosts workflows so changes receive the same validation, conflict checks, backup, reload, and rollback protections.
 
@@ -546,6 +548,8 @@ For temporary interactive testing, use `./scripts/smoke-test-harness.sh --dnsmas
 
 Use the actual mount and project printed by your run. Cleanup removes that project's containers, network, image tag and temporary data, including private backup files owned by the container. Shared Docker image layers and build cache remain reusable; the ordinary `testdata-mount` and other projects remain intact. Cleanup reports failures and can be retried. The normal harness's `--tidy`, `--clear`, and `--reset-managed` also report permission failures instead of claiming a partial deletion succeeded.
 
+Keep that cleanup command even if the temporary directory disappears: cleanup discovers the project's Docker resources independently of the directory. It checks ownership and refuses ambiguous resources or networks with foreign endpoints. Docker connection or inspection failures are reported as incomplete cleanup. Temporary files under `/tmp` are not durable storage; export any test edits you want to keep before cleaning up, replacing the fixture, or rebooting.
+
 ---
 
 ### Browser-to-DNS acceptance tests
@@ -569,6 +573,9 @@ isolated fixture and inspect its reported project, mount, and rendered Compose f
 The standalone project is intentionally outside `DnsmasqWebUI.sln`; after dependency lock files
 have been restored, the runner uses locked restore, builds it, installs Chromium, and collects
 TRX, traces, screenshots, Compose logs, and managed-file metadata in `artifacts/browser/`.
+Each test invocation also records its source commit/tree, before/after cleanliness,
+command, tool versions and exit status. A filtered run is useful development evidence;
+it does not establish complete browser acceptance for a candidate.
 
 ---
 
@@ -674,9 +681,45 @@ Delivery regressions run without systemd or live DNS:
 TEST_SHELL=/bin/dash ./scripts/test-shell.sh
 ```
 
+Real systemd upgrade and rollback acceptance is a separate opt-in VM check:
+[`testdata/installer-systemd/README.md`](testdata/installer-systemd/README.md).
+It uses genuine old and candidate binaries, a local release-download fixture, real
+systemd service state and startup receipts, and DNS confined to the guest. The guest
+script refuses ordinary host execution. Its evidence is distinct from the default
+mocked shell tests; running those tests alone does not verify systemd integration.
+
+`./scripts/test-cleanup-test-harness-docker.sh` separately verifies cleanup with
+new disposable Docker resources, including a mount removed before cleanup and an
+unrelated tag sharing the fixture image. It does not target a retained interactive
+deployment or the ordinary harness.
+
 CI runs the Release tests and shell checks under dash and BusyBox ash. Its DNS matrix uses pinned 2.91 and 2.93 source builds, a 2.93 DNSSEC/nftset build, and the distro package. A distro package below 2.91 must be rejected rather than silently bypassing the minimum version. The feature fixture checks compiled support and configuration syntax; it does not validate an external DNSSEC trust chain or change host nftables rules. Smoke fixtures explicitly set readable permissions and run the **container application process** with umask `0077`.
 
 The manual **Validate** workflow also provides a latest-upstream discovery run and records the resolved version. Pull requests, branch pushes and release tags use the same reusable package verification workflow. Release publication depends on validation and the package gate, checks all four expected archives, and publishes `SHA256SUMS`. `scripts/verify-publish.sh RID PUBLISH_DIR [VERSION]` checks payload completeness and the pinned framework versions, then runs the bounded `--version` probe in a matching glibc/musl container. It requires a Docker host of the matching native architecture. Arm64 jobs use GitHub's native `ubuntu-24.04-arm` runners. This checks the packaged runtime with native dependencies (including ICU); full UI/DNS integration runs in the separate browser fixture. GitHub workflows run only after the changes are pushed.
+
+The **Manual release readiness (no publication)** workflow calls those same validation
+and packaging prerequisites, then records a read-only gate marker. Its default-off
+`simulate_failure` input deliberately fails the shared required validation job: packaging
+and the marker must be skipped, and the overall run remains failed. This exercise never
+creates a release or tag. Publication remains exclusive to the release tag workflow.
+Local workflow checks establish syntax and dependency structure; a recorded GitHub run
+is required to establish the remote gate's actual outcome.
+
+For a local command with source provenance and its original exit status, use:
+
+```bash
+./scripts/record-verification-context.sh \
+  --artifacts artifacts/verification --check unit-tests \
+  --output artifacts/tests -- \
+  dotnet test DnsmasqWebUI.sln -c Release --logger trx \
+    --results-directory artifacts/tests
+```
+
+The helper records dirty source honestly and refuses nested invocation. The browser
+runner already records its test invocations, so run it directly. Do not pass credentials
+in recorded command arguments. Preserve historical reports when replacing acceptance
+evidence: the original environment reconstruction and retrospective defect reproductions
+remain historical qualifications, regardless of later successful runs.
 
 <!-- SUGGESTED SCREENSHOT: BROWSER SHOWING UI AGAINST TEST HARNESS -->
 

@@ -1,0 +1,132 @@
+# Manual, non-publishing release-readiness exercise.
+#
+# Publication remains exclusive to release.yml, which runs only for a pushed v* tag.
+# This workflow has no publication job, no write permission, and never dispatches another
+# workflow. It exists to prove the shared validation and packaging prerequisites and to
+# record a gate marker without publishing.
+#
+# simulate_failure is default-off and narrowly scoped: it sets ci.yml's
+# simulate_validation_failure input, which deliberately fails the required shared tests
+# job that release.yml also executes through its ci.yml validation call. The downstream
+# package and gate jobs are then skipped. The always-running outcome check asserts that
+# expected skip but does not turn the run green: the failed shared validation job keeps
+# the whole run red. That is the failure proof, not a false-green result.
+#
+# The exercise proves the shared ci.yml tests job is a real prerequisite of the gate and
+# that its failure skips the gate. It does not publish, does not create a tag, and does
+# not claim a real release attempt occurred.
+name: Manual release readiness (no publication)
+run-name: Manual release readiness - ${{ github.ref_name }} - no publication
+
+on:
+  workflow_dispatch:
+    inputs:
+      simulate_failure:
+        description: Deliberately fail the shared validation job to prove the gate is skipped
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-release-readiness-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Shared validation prerequisites (ci.yml)
+    uses: ./.github/workflows/ci.yml
+    with:
+      # packages.yml runs once below; skip ci.yml's duplicate package pass.
+      skip_package_gate: true
+      # Release validation runs on a tag push and does not resolve moving latest
+      # upstream. Keep this manual readiness path on the same fixed versions.
+      discover_upstream: false
+      # Default false. When true this fails ci.yml's required shared tests job, which is
+      # the same validation job release.yml depends on.
+      simulate_validation_failure: ${{ inputs.simulate_failure }}
+
+  build:
+    name: Package prerequisites (packages.yml)
+    needs: validate
+    uses: ./.github/workflows/packages.yml
+
+  gate:
+    name: Publication gate marker for ${{ github.ref_name }} (manual run, no publication)
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Record readiness marker without publishing
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SOURCE_REF: ${{ github.ref }}
+          SOURCE_SHA: ${{ github.sha }}
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          mkdir -p artifacts/manual-release-readiness
+          {
+            printf 'workflow: %s\n' "$GITHUB_WORKFLOW"
+            printf 'event: %s\n' "$EVENT_NAME"
+            printf 'ref: %s\n' "$SOURCE_REF"
+            printf 'commit: %s\n' "$SOURCE_SHA"
+            printf 'validate: %s\n' "$VALIDATE_RESULT"
+            printf 'build: %s\n' "$BUILD_RESULT"
+            printf '%s\n' 'publication: not-attempted (manual event; Release workflow is tags-only)'
+          } > artifacts/manual-release-readiness/gate.txt
+          cat artifacts/manual-release-readiness/gate.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manual-release-readiness-gate
+          path: artifacts/manual-release-readiness
+          if-no-files-found: error
+
+  verify-outcome:
+    name: Verify expected gate outcome (must stay red when validation fails)
+    needs: [validate, build, gate]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Assert the gate outcome without masking a real failure
+        env:
+          SIMULATE_FAILURE: ${{ inputs.simulate_failure }}
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          GATE_RESULT: ${{ needs.gate.result }}
+        run: |
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+
+          if [ "$SIMULATE_FAILURE" = true ]; then
+            [ "$VALIDATE_RESULT" = failure ] || fail "expected shared validation failure, got '$VALIDATE_RESULT'"
+            [ "$BUILD_RESULT" = skipped ] || fail "expected package prerequisites to be skipped, got '$BUILD_RESULT'"
+            [ "$GATE_RESULT" = skipped ] || fail "expected the gate to be skipped, got '$GATE_RESULT'"
+            message='Shared validation failed deliberately; package prerequisites and the gate were skipped. This run remains red because the required shared validation job failed. No publication was attempted.'
+          else
+            [ "$VALIDATE_RESULT" = success ] || fail "expected shared validation success, got '$VALIDATE_RESULT'"
+            [ "$BUILD_RESULT" = success ] || fail "expected package prerequisites success, got '$BUILD_RESULT'"
+            [ "$GATE_RESULT" = success ] || fail "expected the gate marker to succeed, got '$GATE_RESULT'"
+            message='Shared validation and package prerequisites succeeded; the manual gate marker was produced. No publication was attempted.'
+          fi
+
+          mkdir -p artifacts/manual-release-readiness
+          printf '%s\n' "$message" > artifacts/manual-release-readiness/outcome.txt
+          {
+            printf '%s\n' '### Manual release-readiness outcome'
+            printf '%s\n' ''
+            printf '%s\n' "$message"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: manual-release-readiness-outcome
+          path: artifacts/manual-release-readiness/outcome.txt
+          if-no-files-found: warn

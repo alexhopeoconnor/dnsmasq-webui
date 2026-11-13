@@ -1,4 +1,6 @@
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config;
+using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Apply;
+using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Apply.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Config.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Reload.Abstractions;
 using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Validation.Abstractions;
@@ -160,6 +162,126 @@ public sealed class EnsureManagedConfigHostedServiceTests
         }
     }
 
+    [Fact]
+    public async Task StartAsync_when_validation_cleanup_is_unconfirmed_restores_snapshots_without_recovery_restart_and_blocks()
+    {
+        const string originalMain = "port=53\n";
+        using var coordinator = new DnsmasqOperationCoordinator();
+        var fixture = CreateFixture(
+            mainContent: originalMain,
+            validationService: new StubValidationService(success: false, cleanupCompleted: false),
+            coordinator: coordinator);
+        try
+        {
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => fixture.Service.StartAsync(CancellationToken.None));
+
+            Assert.Contains("cleanup could not be confirmed", exception.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("manual recovery", exception.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(originalMain, await File.ReadAllTextAsync(fixture.MainConfigPath));
+            Assert.False(File.Exists(fixture.ManagedConfigPath));
+            Assert.False(File.Exists(fixture.ManagedHostsPath));
+            // No recovery restart is safe while the validator's process boundary is unknown.
+            Assert.Equal(0, fixture.Reload.RestartCalls);
+            Assert.NotNull(coordinator.BlockedReason);
+        }
+        finally
+        {
+            fixture.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task StartAsync_when_validation_throws_restores_snapshots_without_recovery_restart_and_blocks()
+    {
+        const string originalMain = "port=53\n";
+        using var coordinator = new DnsmasqOperationCoordinator();
+        var fixture = CreateFixture(
+            mainContent: originalMain,
+            validationService: new StubValidationService(success: false, throws: true),
+            coordinator: coordinator);
+        try
+        {
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => fixture.Service.StartAsync(CancellationToken.None));
+
+            Assert.Contains("could not complete safely", exception.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("manual recovery", exception.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(originalMain, await File.ReadAllTextAsync(fixture.MainConfigPath));
+            Assert.False(File.Exists(fixture.ManagedConfigPath));
+            Assert.False(File.Exists(fixture.ManagedHostsPath));
+            Assert.Equal(0, fixture.Reload.RestartCalls);
+            Assert.NotNull(coordinator.BlockedReason);
+        }
+        finally
+        {
+            fixture.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task StartAsync_when_validation_times_out_with_confirmed_cleanup_restores_state_without_blocking()
+    {
+        const string originalMain = "port=53\n";
+        using var coordinator = new DnsmasqOperationCoordinator();
+        var fixture = CreateFixture(
+            mainContent: originalMain,
+            validationService: new StubValidationService(success: false, cleanupCompleted: true, timedOut: true),
+            coordinator: coordinator);
+        try
+        {
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => fixture.Service.StartAsync(CancellationToken.None));
+
+            Assert.Contains("validation", exception.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(originalMain, await File.ReadAllTextAsync(fixture.MainConfigPath));
+            Assert.False(File.Exists(fixture.ManagedConfigPath));
+            Assert.False(File.Exists(fixture.ManagedHostsPath));
+            // The candidate was never applied; this restart re-applies the recovered daemon state.
+            Assert.Equal(1, fixture.Reload.RestartCalls);
+            Assert.Null(coordinator.BlockedReason);
+        }
+        finally
+        {
+            fixture.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task StartAsync_when_validation_reports_timeout_or_cancellation_with_success_does_not_apply(
+        bool timedOut,
+        bool cancelled)
+    {
+        const string originalMain = "port=53\n";
+        using var coordinator = new DnsmasqOperationCoordinator();
+        var fixture = CreateFixture(
+            mainContent: originalMain,
+            validationService: new StubValidationService(
+                success: true,
+                cleanupCompleted: true,
+                timedOut: timedOut,
+                cancelled: cancelled),
+            coordinator: coordinator);
+        try
+        {
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => fixture.Service.StartAsync(CancellationToken.None));
+
+            Assert.Contains("validation", exception.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(originalMain, await File.ReadAllTextAsync(fixture.MainConfigPath));
+            Assert.False(File.Exists(fixture.ManagedConfigPath));
+            Assert.False(File.Exists(fixture.ManagedHostsPath));
+            Assert.Equal(1, fixture.Reload.RestartCalls);
+            Assert.Null(coordinator.BlockedReason);
+        }
+        finally
+        {
+            fixture.Dispose();
+        }
+    }
+
     private static HostedServiceFixture CreateFixture(
         string mainContent,
         string? managedContent = null,
@@ -167,7 +289,8 @@ public sealed class EnsureManagedConfigHostedServiceTests
         string? restartCommand = "restart dnsmasq",
         string? reloadCommand = null,
         IConfigValidationService? validationService = null,
-        IDnsmasqConfigService? configService = null)
+        IDnsmasqConfigService? configService = null,
+        IDnsmasqOperationCoordinator? coordinator = null)
     {
         var directory = Path.Combine(Path.GetTempPath(), "dnsmasq-startup-overlay-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -213,6 +336,8 @@ public sealed class EnsureManagedConfigHostedServiceTests
             .AddScoped<IReloadService>(_ => reload);
         if (validationService != null)
             services.AddScoped<IConfigValidationService>(_ => validationService);
+        if (coordinator != null)
+            services.AddSingleton<IDnsmasqOperationCoordinator>(coordinator);
         var provider = services.BuildServiceProvider();
         var service = new EnsureManagedConfigHostedService(
             provider.GetRequiredService<IServiceScopeFactory>(),
@@ -300,10 +425,24 @@ public sealed class EnsureManagedConfigHostedServiceTests
         }
     }
 
-    private sealed class StubValidationService(bool success) : IConfigValidationService
+    private sealed class StubValidationService(
+        bool success,
+        bool cleanupCompleted = true,
+        bool timedOut = false,
+        bool cancelled = false,
+        bool throws = false) : IConfigValidationService
     {
-        public Task<ConfigValidationResult> ValidateAsync(CancellationToken ct = default) =>
-            Task.FromResult(new ConfigValidationResult(success, true, success ? 0 : 1, null, null, "validation failed"));
+        public Task<ConfigValidationResult> ValidateAsync(CancellationToken ct = default)
+        {
+            if (throws)
+                throw new IOException("validation completion unknown");
+            return Task.FromResult(new ConfigValidationResult(success, true, success ? 0 : 1, null, "validation failed", "validation failed")
+            {
+                CleanupCompleted = cleanupCompleted,
+                TimedOut = timedOut,
+                Cancelled = cancelled
+            });
+        }
     }
 
     private sealed class ThrowingConfigService : IDnsmasqConfigService
