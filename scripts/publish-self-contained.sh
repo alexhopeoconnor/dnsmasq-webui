@@ -69,6 +69,50 @@ run_dotnet_with_version() {
   fi
 }
 
+# Generated self-contained payloads must be readable and traversable by a non-root service
+# account regardless of the builder's umask or NuGet/runtime cache modes. Only the designated
+# publish directory is changed. Symbolic links and files with multiple hard links are rejected
+# before chmod so a shared cache/source inode can never be widened through the output. Reflink
+# copies have independent inodes and modes, so they are safe.
+normalize_publish_permissions() {
+  publish_dir=$1
+  [ ! -L "$publish_dir" ] || {
+    echo "Error: publish output is a symbolic link; refusing to normalize: $publish_dir" >&2
+    return 1
+  }
+  symlinks=$(find "$publish_dir" -type l -print)
+  if [ -n "$symlinks" ]; then
+    echo "Error: generated publish output contains symbolic links; refusing to normalize a non-private payload:" >&2
+    printf '%s\n' "$symlinks" >&2
+    return 1
+  fi
+  hard_links=$(find "$publish_dir" -type f -links +1 -print)
+  if [ -n "$hard_links" ]; then
+    echo "Error: generated publish output contains hard-linked files; refusing to change shared inode permissions:" >&2
+    printf '%s\n' "$hard_links" >&2
+    return 1
+  fi
+  [ -f "$publish_dir/DnsmasqWebUI" ] || {
+    echo "Error: generated publish output is missing the DnsmasqWebUI apphost." >&2
+    return 1
+  }
+
+  find "$publish_dir" -type d -exec chmod 0755 {} +
+  # Local/private configuration must never be widened if it accidentally reaches output.
+  find "$publish_dir" -type f \
+    ! -name 'appsettings.Local.json' \
+    ! -name 'appsettings.local.json' \
+    ! -name 'appsettings.Overrides.json' \
+    ! -name 'appsettings.*.local.json' \
+    ! -name '.env' \
+    ! -name '.env.*' \
+    -exec chmod 0644 {} +
+  chmod 0755 "$publish_dir/DnsmasqWebUI"
+  if [ -f "$publish_dir/createdump" ]; then
+    chmod 0755 "$publish_dir/createdump"
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|-?|--help)
@@ -206,6 +250,8 @@ OUT_DIR="$REPO_ROOT/src/DnsmasqWebUI/bin/Release/net10.0/$RID/publish"
 echo ""
 # Advertise the side-effect-free runtime probe to the staged installer.
 printf '%s\n' 'dnsmasq-webui --version v1' > "$OUT_DIR/installer-preflight"
+normalize_publish_permissions "$OUT_DIR"
+echo "Normalized generated payload permissions (directories 0755, files 0644, apphost/createdump 0755)."
 echo "Done. Output: $OUT_DIR"
 echo "Run on this host:    $OUT_DIR/DnsmasqWebUI"
 echo "Copy to another:    rsync -av $OUT_DIR/ user@host:/opt/dnsmasq-webui/"

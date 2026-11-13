@@ -20,6 +20,9 @@ CASES=""
 KEEP=0
 
 APP_PORT=${APP_PORT:-18080}
+WAIT_HTTP_SECONDS=${WAIT_HTTP_SECONDS:-90}
+WAIT_DNS_SECONDS=${WAIT_DNS_SECONDS:-60}
+INSTALLER_WALL_TIMEOUT=${INSTALLER_WALL_TIMEOUT:-120}
 INSTALL_DIR=/opt/dnsmasq-webui
 UNIT=/etc/systemd/system/dnsmasq-webui.service
 ENV_FILE=/etc/default/dnsmasq-webui
@@ -394,25 +397,23 @@ SUDO
 }
 
 wait_http_root() {
-  i=0
-  while [ "$i" -lt 180 ]; do
+  deadline=$(( $(date +%s) + WAIT_HTTP_SECONDS ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
     if curl -fsS --max-time 2 "http://127.0.0.1:$APP_PORT/" >/dev/null 2>&1; then
       return 0
     fi
-    i=$((i + 1))
     sleep 1
   done
   journalctl -u dnsmasq-webui.service -n 80 --no-pager >&2 || true
-  fail "application HTTP did not become ready"
+  fail "application HTTP did not become ready before the ${WAIT_HTTP_SECONDS}s deadline"
 }
 
 wait_http_ready() {
-  i=0
-  while [ "$i" -lt 180 ]; do
+  deadline=$(( $(date +%s) + WAIT_HTTP_SECONDS ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
     if curl -fsS --max-time 2 "http://127.0.0.1:$APP_PORT/healthz/ready" >/dev/null 2>&1; then
       return 0
     fi
-    i=$((i + 1))
     sleep 1
   done
   journalctl -u dnsmasq-webui.service -n 80 --no-pager >&2 || true
@@ -420,17 +421,16 @@ wait_http_ready() {
 }
 
 wait_dns() {
-  i=0
-  while [ "$i" -lt 60 ]; do
-    answer=$(dig +short @127.0.0.1 upgrade-fixture.test 2>/dev/null | head -n1 || true)
+  deadline=$(( $(date +%s) + WAIT_DNS_SECONDS ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    answer=$(dig +time=1 +tries=1 +short @127.0.0.1 upgrade-fixture.test 2>/dev/null | head -n1 || true)
     if [ "$answer" = "192.0.2.88" ]; then
       return 0
     fi
-    i=$((i + 1))
     sleep 1
   done
   journalctl -u dnsmasq-fixture.service -n 80 --no-pager >&2 || true
-  fail "dnsmasq fixture did not answer upgrade-fixture.test"
+  fail "dnsmasq fixture did not answer upgrade-fixture.test before the ${WAIT_DNS_SECONDS}s deadline"
 }
 
 probe_http() {
@@ -448,7 +448,7 @@ probe_dns() {
   file=$1
   {
     printf 'query=upgrade-fixture.test\n'
-    printf 'answer=%s\n' "$(dig +short @127.0.0.1 upgrade-fixture.test 2>/dev/null | head -n1 || true)"
+    printf 'answer=%s\n' "$(dig +time=1 +tries=1 +short @127.0.0.1 upgrade-fixture.test 2>/dev/null | head -n1 || true)"
   } > "$file"
 }
 
@@ -614,7 +614,8 @@ baseline() {
 run_installer() {
   timeout_s=$1
   shift
-  ( cd "$REPO_DIR" && DNSMASQ_INSTALL_STARTUP_TIMEOUT_SECONDS=$timeout_s ./scripts/install.sh "$@" ) \
+  ( cd "$REPO_DIR" && timeout --kill-after=10 "$INSTALLER_WALL_TIMEOUT" \
+      env DNSMASQ_INSTALL_STARTUP_TIMEOUT_SECONDS=$timeout_s ./scripts/install.sh "$@" ) \
     > "$CASE_DIR/installer.log" 2>&1
 }
 
@@ -831,15 +832,19 @@ run_case() {
   chmod 0755 "$CASE_DIR"
   : > "$CASE_DIR/assertions.txt"
   log "=== case $name ==="
-  if (
+  # Run the case in a subshell with errexit enabled. The parent must not use
+  # this subshell as an if/while condition: POSIX shells suppress errexit for
+  # the whole condition context, which would let a failed installer or
+  # assertion continue and turn a false pass into a hung wait. Disable errexit
+  # only in the parent while capturing the subshell status, then restore it.
+  set +e
+  (
     trap - 0
     set -eu
     "$func"
-  ); then
-    status=0
-  else
-    status=$?
-  fi
+  )
+  status=$?
+  set -e
   collect_case_logs || true
   if [ "$status" -eq 0 ]; then
     printf 'PASS %s\n' "$name" >> "$EVIDENCE_DIR/SUMMARY.txt"

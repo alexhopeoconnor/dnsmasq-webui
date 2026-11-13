@@ -265,7 +265,15 @@ public sealed class DnsmasqBrowserAcceptanceTests : BrowserScenarioTest
             var host = NewTestHost();
             await NavigateAsync("hosts");
             await WaitForHeadingAsync("Hosts Configuration");
-            await Page.GetByTitle("Add a new host entry").ClickAsync();
+            var addHost = Page.GetByTitle("Add a new host entry");
+            await addHost.WaitForAsync();
+
+            // The direct and authenticated proxy passes share one fixture, and the external edit
+            // control appends the same fixed row each time. Capture the row count that is already
+            // on disk before staging, then require exactly one additional adopted row after discard.
+            var externalRowsBefore = await ManagedHostRows("browser-external-conflict.test").CountAsync();
+
+            await addHost.ClickAsync();
             await FillCurrentHostEditorAsync("192.0.2.211", host);
             await CommitCurrentHostRowAsync();
 
@@ -300,11 +308,13 @@ public sealed class DnsmasqBrowserAcceptanceTests : BrowserScenarioTest
             await saveDialog.WaitForAsync(new LocatorWaitForOptions { State = WaitForSelectorState.Hidden });
 
             // The explicit discard reads the replacement snapshot before clearing only the
-            // Hosts draft, then shows the external row now on disk.
+            // Hosts draft. The shared fixture may already hold earlier copies of the fixed
+            // external row, so require exactly one new disk row rather than a unique locator.
             await Expect(conflict).ToBeVisibleAsync();
             await discard.ClickAsync();
             await Expect(conflict).ToBeHiddenAsync();
-            await ManagedHostRows("browser-external-conflict.test").WaitForAsync();
+            await Expect(ManagedHostRows("browser-external-conflict.test"))
+                .ToHaveCountAsync(externalRowsBefore + 1);
             Xunit.Assert.Equal(0, await ManagedHostRows(host).CountAsync());
         });
 

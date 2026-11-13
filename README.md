@@ -451,6 +451,8 @@ sudo ./scripts/install.sh --uninstall --purge --system
 
 **Output:** `src/DnsmasqWebUI/bin/Release/net10.0/<RID>/publish/`
 
+Generated release files are readable and their directories traversable by the service account, independently of the build umask. The publisher adjusts only its generated payload; it does not change source configuration or package-cache permissions. Package verification runs the side-effect-free `--version` command as an unprivileged user, including when checking an extracted archive.
+
 ---
 
 ### scripts/prepare-test-mount.sh

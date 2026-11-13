@@ -17,6 +17,7 @@
 - Retain bundled defaults for comparison and verify completed application startup before accepting an upgrade of a running service.
 - Add an opt-in disposable VM fixture for genuine-binary installation, real systemd startup receipts, service-state preservation and rollback.
 - Pin the .NET release toolchain, lock dependencies, remove the unused SignalR client package, and gate release packaging on verification.
+- Normalize generated release payload permissions so restrictive build umasks do not prevent custom service accounts from loading the native runtime; verify package startup as an unprivileged user.
 - Record command exit status and source provenance for acceptance runs; add a nonpublishing manual exercise of the shared release prerequisites.
 - Expand the isolated dnsmasq compatibility and restrictive-umask harness matrix.
 - Print the temporary interactive test URL and a cleanup command that removes private container-owned fixture files; report incomplete cleanup.

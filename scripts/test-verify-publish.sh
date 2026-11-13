@@ -25,14 +25,44 @@ MOCK
 chmod +x "$TEST_DIR/bin/docker"
 PATH="$TEST_DIR/bin:$PATH"
 export PATH
-for file in DnsmasqWebUI DnsmasqWebUI.dll libcoreclr.so System.Private.CoreLib.dll wwwroot/app.css; do
+for file in DnsmasqWebUI DnsmasqWebUI.dll libhostfxr.so libcoreclr.so System.Private.CoreLib.dll wwwroot/app.css; do
   printf 'fixture\n' > "$TEST_DIR/publish/$file"
 done
 printf 'dnsmasq-webui --version v1\n' > "$TEST_DIR/publish/installer-preflight"
 runtime_version=$(sed -n 's/.*<RuntimeFrameworkVersion>\([^<]*\)<\/RuntimeFrameworkVersion>.*/\1/p' "$SCRIPT_DIR/../Directory.Build.props")
 printf '{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"%s"},{"name":"Microsoft.AspNetCore.App","version":"%s"}]}}\n' "$runtime_version" "$runtime_version" > "$TEST_DIR/publish/DnsmasqWebUI.runtimeconfig.json"
+# Test fixtures may be created under a restrictive harness umask; model the normalized
+# generated payload expected by verify-publish.
+find "$TEST_DIR/publish" -type d -exec chmod 755 {} +
+find "$TEST_DIR/publish" -type f -exec chmod 644 {} +
+chmod 755 "$TEST_DIR/publish/DnsmasqWebUI"
 run_test_shell "$SCRIPT_DIR/verify-publish.sh" linux-x64 "$TEST_DIR/publish" v0.0.11
 grep -Fq -- '--network none --read-only' "$PROBE_CALLS"
+grep -Fq -- '--user 65534:65534' "$PROBE_CALLS"
+chmod 600 "$TEST_DIR/publish/libhostfxr.so"
+: > "$PROBE_CALLS"
+if run_test_shell "$SCRIPT_DIR/verify-publish.sh" linux-x64 "$TEST_DIR/publish" v0.0.11 > "$TEST_DIR/permission.log" 2>&1; then
+  echo 'owner-only runtime library accepted' >&2; exit 1
+fi
+grep -Fq 'non-root service account cannot read' "$TEST_DIR/permission.log"
+! grep -q '^run ' "$PROBE_CALLS"
+chmod 644 "$TEST_DIR/publish/libhostfxr.so"
+ln "$TEST_DIR/publish/libcoreclr.so" "$TEST_DIR/publish/libcoreclr.link.so"
+: > "$PROBE_CALLS"
+if run_test_shell "$SCRIPT_DIR/verify-publish.sh" linux-x64 "$TEST_DIR/publish" v0.0.11 > "$TEST_DIR/hardlink.log" 2>&1; then
+  echo 'hard-linked runtime library accepted' >&2; exit 1
+fi
+grep -Fq 'hard-linked files' "$TEST_DIR/hardlink.log"
+! grep -q '^run ' "$PROBE_CALLS"
+rm "$TEST_DIR/publish/libcoreclr.link.so"
+ln -s libcoreclr.so "$TEST_DIR/publish/libcoreclr.link.so"
+: > "$PROBE_CALLS"
+if run_test_shell "$SCRIPT_DIR/verify-publish.sh" linux-x64 "$TEST_DIR/publish" v0.0.11 > "$TEST_DIR/symlink.log" 2>&1; then
+  echo 'symlinked runtime library accepted' >&2; exit 1
+fi
+grep -Fq 'symbolic links' "$TEST_DIR/symlink.log"
+! grep -q '^run ' "$PROBE_CALLS"
+rm "$TEST_DIR/publish/libcoreclr.link.so"
 PROBE_ARCH=aarch64
 export PROBE_ARCH
 : > "$PROBE_CALLS"
