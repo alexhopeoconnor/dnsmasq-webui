@@ -21,6 +21,7 @@ public partial class AppLogsSection : IAsyncDisposable
     private bool _logsContentReceived;
     private bool _refreshing;
     private bool _listening;
+    private bool _disposed;
     private int _intervalSeconds;
     private string _logLevel = "Information";
     private bool _logLevelDisabled;
@@ -52,12 +53,20 @@ public partial class AppLogsSection : IAsyncDisposable
         if (!firstRender) return;
         _intervalSeconds = RefreshIntervalSeconds;
 
-        _logsJs = await JSRuntime.InvokeAsyncSafe<IJSObjectReference>("import", default, "./js/logs.js");
-        if (_logsJs == null)
+        var logsJs = await JSRuntime.InvokeAsyncSafe<IJSObjectReference>("import", default, "./js/logs.js");
+        if (_disposed)
+        {
+            // The circuit navigated away while the module import was pending. Dispose the late
+            // module and never attach a subscription or timer to the disposed component.
+            await logsJs.DisposeAsyncSafe();
+            return;
+        }
+        if (logsJs == null)
         {
             Logger.LogDebug("AppLogsSection: logs JS module unavailable (prerender, disconnect, or import failure)");
             return;
         }
+        _logsJs = logsJs;
 
         _subscription = LocalLogsFeed.Subscribe(LocalLogsStream.Application);
         _receiveTask = ReceiveUpdatesAsync(_subscription);
@@ -71,6 +80,8 @@ public partial class AppLogsSection : IAsyncDisposable
         catch (OperationCanceledException) { }
         catch (Exception ex) { Logger.LogDebug(ex, "Could not load app log level"); }
 
+        if (_disposed)
+            return;
         await RequestRefreshAsync();
     }
 
@@ -79,7 +90,7 @@ public partial class AppLogsSection : IAsyncDisposable
 
     private async Task RequestRefreshAsync()
     {
-        if (_cts.Token.IsCancellationRequested || _logsJs == null)
+        if (_disposed || _cts.Token.IsCancellationRequested || _logsJs == null)
             return;
         _refreshing = true;
         StateHasChanged();
@@ -99,13 +110,14 @@ public partial class AppLogsSection : IAsyncDisposable
         finally
         {
             _refreshing = false;
-            StateHasChanged();
+            if (!_disposed)
+                StateHasChanged();
         }
     }
 
     private async Task OnLogLevelChanged()
     {
-        if (string.IsNullOrEmpty(_logLevel)) return;
+        if (_disposed || string.IsNullOrEmpty(_logLevel)) return;
         _logLevelDisabled = true;
         try
         {
@@ -116,12 +128,15 @@ public partial class AppLogsSection : IAsyncDisposable
         finally
         {
             _logLevelDisabled = false;
-            StateHasChanged();
+            if (!_disposed)
+                StateHasChanged();
         }
     }
 
     private void RestartPollTimer()
     {
+        if (_disposed)
+            return;
         _pollTimer?.Dispose();
         _pollTimer = new Timer(
             _ => _ = InvokeAsync(PollTick),
@@ -130,7 +145,8 @@ public partial class AppLogsSection : IAsyncDisposable
             TimeSpan.FromSeconds(_intervalSeconds));
     }
 
-    private Task PollTick() => _cts.Token.IsCancellationRequested ? Task.CompletedTask : RequestRefreshAsync();
+    private Task PollTick() =>
+        _disposed || _cts.Token.IsCancellationRequested ? Task.CompletedTask : RequestRefreshAsync();
 
     private async Task ReceiveUpdatesAsync(ILocalLogsSubscription subscription)
     {
@@ -144,8 +160,8 @@ public partial class AppLogsSection : IAsyncDisposable
                 await InvokeAsync(RequestRefreshAsync);
             }
         }
-        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
-        catch (ObjectDisposedException) when (_cts.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (_disposed || _cts.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (_disposed) { }
         catch (Exception ex)
         {
             Logger.LogDebug(ex, "App log feed stopped unexpectedly");
@@ -154,11 +170,13 @@ public partial class AppLogsSection : IAsyncDisposable
 
     private Task ApplyUpdateAsync(LogsUpdatePayload payload) => InvokeAsync(async () =>
     {
-        if (_logsJs == null) return;
+        if (_disposed || _logsJs == null) return;
         if (payload.Mode == "replace")
             await _logsJs.InvokeVoidAsyncSafe("replaceLogs", AppLogsPreId, payload.Content, LogsOptions);
         else
             await _logsJs.InvokeVoidAsyncSafe("appendLogs", AppLogsPreId, payload.Content, LogsOptions);
+        if (_disposed)
+            return;
         _logsContentReceived = true;
         SetJustUpdated();
         StateHasChanged();
@@ -166,6 +184,8 @@ public partial class AppLogsSection : IAsyncDisposable
 
     private void SetJustUpdated()
     {
+        if (_disposed)
+            return;
         _justUpdated = true;
         _justUpdatedResetTimer?.Dispose();
         _justUpdatedResetTimer = new Timer(_ =>
@@ -174,6 +194,8 @@ public partial class AppLogsSection : IAsyncDisposable
             _justUpdatedResetTimer = null;
             _ = InvokeAsync(() =>
             {
+                if (_disposed)
+                    return;
                 _justUpdated = false;
                 StateHasChanged();
             });
@@ -182,6 +204,9 @@ public partial class AppLogsSection : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (_disposed)
+            return;
+        _disposed = true;
         _pollTimer?.Dispose();
         _justUpdatedResetTimer?.Dispose();
         _cts.Cancel();
@@ -191,6 +216,7 @@ public partial class AppLogsSection : IAsyncDisposable
         {
             try { await _receiveTask; }
             catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) when (_disposed) { }
         }
         _cts.Dispose();
         await _logsJs.DisposeAsyncSafe();

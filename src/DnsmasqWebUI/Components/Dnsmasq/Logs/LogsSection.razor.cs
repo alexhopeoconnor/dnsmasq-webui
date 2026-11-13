@@ -20,6 +20,7 @@ public partial class LogsSection : IAsyncDisposable
     private bool _justUpdated;
     private bool _logsContentReceived;
     private bool _listening;
+    private bool _disposed;
     private int _intervalSeconds;
     private ILocalLogsSubscription? _subscription;
     private Task? _receiveTask;
@@ -51,12 +52,20 @@ public partial class LogsSection : IAsyncDisposable
         _intervalSeconds = RefreshIntervalSeconds;
         _status = Status;
 
-        _logsJs = await JSRuntime.InvokeAsyncSafe<IJSObjectReference>("import", default, "./js/logs.js");
-        if (_logsJs == null)
+        var logsJs = await JSRuntime.InvokeAsyncSafe<IJSObjectReference>("import", default, "./js/logs.js");
+        if (_disposed)
+        {
+            // The circuit navigated away while the module import was pending. Dispose the late
+            // module and never attach a subscription or timer to the disposed component.
+            await logsJs.DisposeAsyncSafe();
+            return;
+        }
+        if (logsJs == null)
         {
             Logger.LogDebug("LogsSection: logs JS module unavailable (prerender, disconnect, or import failure)");
             return;
         }
+        _logsJs = logsJs;
 
         _subscription = LocalLogsFeed.Subscribe(LocalLogsStream.Dnsmasq);
         _receiveTask = ReceiveUpdatesAsync(_subscription);
@@ -67,6 +76,8 @@ public partial class LogsSection : IAsyncDisposable
 
     private void RestartPollTimer()
     {
+        if (_disposed)
+            return;
         _pollTimer?.Dispose();
         _pollTimer = new Timer(
             _ => _ = InvokeAsync(PollTick),
@@ -75,11 +86,12 @@ public partial class LogsSection : IAsyncDisposable
             TimeSpan.FromSeconds(_intervalSeconds));
     }
 
-    private Task PollTick() => _cts.Token.IsCancellationRequested ? Task.CompletedTask : RequestRefreshAsync();
+    private Task PollTick() =>
+        _disposed || _cts.Token.IsCancellationRequested ? Task.CompletedTask : RequestRefreshAsync();
 
     private async Task RequestRefreshAsync()
     {
-        if (_cts.Token.IsCancellationRequested || _logsJs == null)
+        if (_disposed || _cts.Token.IsCancellationRequested || _logsJs == null)
             return;
         _refreshing = true;
         StateHasChanged();
@@ -95,7 +107,8 @@ public partial class LogsSection : IAsyncDisposable
         finally
         {
             _refreshing = false;
-            StateHasChanged();
+            if (!_disposed)
+                StateHasChanged();
         }
     }
 
@@ -113,8 +126,8 @@ public partial class LogsSection : IAsyncDisposable
                 await ApplyUpdateAsync(payload);
             }
         }
-        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
-        catch (ObjectDisposedException) when (_cts.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (_disposed || _cts.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (_disposed) { }
         catch (Exception ex)
         {
             Logger.LogDebug(ex, "Dnsmasq log feed stopped unexpectedly");
@@ -123,11 +136,13 @@ public partial class LogsSection : IAsyncDisposable
 
     private Task ApplyUpdateAsync(LogsUpdatePayload payload) => InvokeAsync(async () =>
     {
-        if (_logsJs == null) return;
+        if (_disposed || _logsJs == null) return;
         if (payload.Mode == "replace")
             await _logsJs.InvokeVoidAsyncSafe("replaceLogs", LogsPreId, payload.Content, LogsOptions);
         else
             await _logsJs.InvokeVoidAsyncSafe("appendLogs", LogsPreId, payload.Content, LogsOptions);
+        if (_disposed)
+            return;
         _logsContentReceived = true;
         SetJustUpdated();
         StateHasChanged();
@@ -135,6 +150,8 @@ public partial class LogsSection : IAsyncDisposable
 
     private void SetJustUpdated()
     {
+        if (_disposed)
+            return;
         _justUpdated = true;
         _justUpdatedResetTimer?.Dispose();
         _justUpdatedResetTimer = new Timer(_ =>
@@ -143,6 +160,8 @@ public partial class LogsSection : IAsyncDisposable
             _justUpdatedResetTimer = null;
             _ = InvokeAsync(() =>
             {
+                if (_disposed)
+                    return;
                 _justUpdated = false;
                 StateHasChanged();
             });
@@ -151,6 +170,9 @@ public partial class LogsSection : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (_disposed)
+            return;
+        _disposed = true;
         _pollTimer?.Dispose();
         _justUpdatedResetTimer?.Dispose();
         _cts.Cancel();
@@ -160,6 +182,7 @@ public partial class LogsSection : IAsyncDisposable
         {
             try { await _receiveTask; }
             catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) when (_disposed) { }
         }
         _cts.Dispose();
         await _logsJs.DisposeAsyncSafe();

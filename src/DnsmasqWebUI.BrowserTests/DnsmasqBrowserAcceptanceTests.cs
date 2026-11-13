@@ -12,6 +12,64 @@ namespace DnsmasqWebUI.BrowserTests;
 public sealed class DnsmasqBrowserAcceptanceTests : BrowserScenarioTest
 {
     [BrowserFact]
+    public Task Rapid_status_to_hosts_navigation_while_logs_module_is_pending_keeps_the_circuit_usable() =>
+        RunScenarioAsync(async () =>
+        {
+            const string routePattern = "**/js/logs.js";
+            var importRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseImport = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            await Page.RouteAsync(routePattern, async route =>
+            {
+                importRequested.TrySetResult();
+                try
+                {
+                    await releaseImport.Task.WaitAsync(Settings.Timeout);
+                }
+                catch (TimeoutException)
+                {
+                    return;
+                }
+
+                await route.ContinueAsync();
+            });
+
+            try
+            {
+                await NavigateAsync("");
+                await importRequested.Task.WaitAsync(Settings.Timeout);
+
+                // Leave the module import pending while the same circuit navigates away from the
+                // status page, then complete it after the Hosts route has rendered.
+                await Page.GetByRole(AriaRole.Link, new() { Name = "Hosts", Exact = true }).ClickAsync();
+                await WaitForHeadingAsync("Hosts Configuration");
+
+                var logsModuleResponse = Page.WaitForResponseAsync(routePattern);
+                releaseImport.TrySetResult();
+                await logsModuleResponse.WaitAsync(Settings.Timeout);
+
+                // A healthy circuit must still process server-rendered Hosts edits after the
+                // late module response completes.
+                var addHost = Page.GetByTitle("Add a new host entry");
+                await Expect(addHost).ToBeVisibleAsync();
+                await addHost.ClickAsync();
+                var editor = Page.Locator("tr.hosts-row--editing");
+                await Expect(editor).ToBeVisibleAsync();
+                await Page.GetByRole(AriaRole.Group, new() { Name = "Save or finish editing this row", Exact = true })
+                    .GetByRole(AriaRole.Button, new() { Name = "Cancel", Exact = true })
+                    .ClickAsync();
+                await Expect(editor).ToBeHiddenAsync();
+                await Expect(addHost).ToBeVisibleAsync();
+                await Expect(Page.Locator("#blazor-error-ui")).ToBeHiddenAsync();
+            }
+            finally
+            {
+                releaseImport.TrySetResult();
+                await Page.UnrouteAsync(routePattern);
+            }
+        });
+
+    [BrowserFact]
     public Task Managed_hosts_can_be_created_edited_and_deleted_through_the_UI() =>
         RunScenarioAsync(async () =>
         {

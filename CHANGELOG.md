@@ -11,6 +11,7 @@
 - Show managed Hosts conflicts immediately after refresh and offer a scoped discard/reload that preserves unrelated staged changes.
 - Preserve every whitespace-separated Hosts alias when parsing and writing records, so alias-only external edits participate in conflict detection.
 - Use in-process server UI clients and local log fan-out rather than public proxy callbacks.
+- Stop log-panel initialization and queued updates after disposal so navigating away during asynchronous setup cannot break the browser circuit.
 - Preserve unrelated nested logging settings when changing levels or filters, using serialized atomic writes that retain file metadata.
 - Keep unfinished editor inputs protected during navigation and make status/loading failures retryable without losing drafts.
 - Preserve installer configuration across staged upgrades and add deployment rollback checks.
