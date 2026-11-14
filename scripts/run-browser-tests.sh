@@ -20,6 +20,8 @@ BROWSER_DNS_QUERY="$SCRIPT_DIR/browser-dns-query.sh"
 BROWSER_RETRY_FAULT="$SCRIPT_DIR/browser-arm-retry-fault.sh"
 BROWSER_APPLY_FAILURE="$SCRIPT_DIR/browser-arm-apply-failure.sh"
 BROWSER_MANUAL_RESTORE="$SCRIPT_DIR/browser-manual-restore-fixture.sh"
+BROWSER_HOLD_APPLY="$SCRIPT_DIR/browser-hold-apply.sh"
+BROWSER_LEASE_POLL="$SCRIPT_DIR/browser-lease-poll-fixture.sh"
 VERIFICATION_HELPER="$SCRIPT_DIR/record-verification-context.sh"
 ARTIFACT_ROOT=${DNSMASQ_WEBUI_BROWSER_ARTIFACTS:-"$REPO_ROOT/artifacts/browser"}
 # Browser tests run from their build output directory. Normalize a caller-provided relative
@@ -45,6 +47,8 @@ DNS_ADDRESS=""
 STATUS_FAULT_MARKER="/data/.dnsmasq-webui-browser-status-fault"
 APP_PATH_BASE=""
 APPLY_FAILURE_COMMAND=""
+HOLD_APPLY_COMMAND=""
+LEASE_POLL_COMMAND=""
 RETRY_FAULT_COMMAND=""
 PROXY_URL=""
 
@@ -195,6 +199,8 @@ configure_controls() {
   EXTERNAL_EDIT_COMMAND="$COMPOSE_COMMAND exec -T app sh -c 'printf \"%s\\n\" \"192.0.2.250 browser-external-conflict.test\" >> /data/zz-dnsmasq-webui.hosts'"
   LOG_COMMAND="$COMPOSE_COMMAND logs --no-color"
   APPLY_FAILURE_COMMAND="$(shell_quote "$BROWSER_APPLY_FAILURE") --project $(shell_quote "$BROWSER_PROJECT") --compose $(shell_quote "$BROWSER_COMPOSE")"
+  HOLD_APPLY_COMMAND="$(shell_quote "$BROWSER_HOLD_APPLY") $(shell_quote "$BROWSER_PROJECT") $(shell_quote "$BROWSER_COMPOSE") {action}"
+  LEASE_POLL_COMMAND="$(shell_quote "$BROWSER_LEASE_POLL") $(shell_quote "$BROWSER_PROJECT") $(shell_quote "$BROWSER_COMPOSE") {action} {name} {address}"
   MANUAL_RESTORE_COMMAND="$(shell_quote "$BROWSER_MANUAL_RESTORE") $(shell_quote "$BROWSER_PROJECT") $(shell_quote "$BROWSER_COMPOSE") {action} {name} {address}"
 }
 
@@ -210,12 +216,10 @@ run_suite() {
 
   suite_filter=""
   case "$mode" in
-    direct)
-      # These two scenarios require the prefixed proxy/fault fixture.
+    direct|proxy-root)
+      # These two scenarios require the prefixed proxy/fault fixture. The authenticated
+      # root pass deliberately runs every other workflow, including all repair regressions.
       suite_filter='FullyQualifiedName!~Loading_failure_exposes_retry_and_recovery&FullyQualifiedName!~Proxy_path_base_preserves_assets_and_navigation'
-      ;;
-    proxy-root)
-      suite_filter='FullyQualifiedName~Settings_and_both_live_log_panels_and_downloads_work_through_the_public_URL'
       ;;
   esac
   if [ -n "$TEST_FILTER" ]; then
@@ -238,6 +242,8 @@ run_suite() {
   DNSMASQ_WEBUI_BROWSER_CONFIG_APPLY_COMMAND="$CONFIG_APPLY_COMMAND" \
   DNSMASQ_WEBUI_BROWSER_EXTERNAL_EDIT_COMMAND="$EXTERNAL_EDIT_COMMAND" \
   DNSMASQ_WEBUI_BROWSER_APPLY_FAILURE_COMMAND="$APPLY_FAILURE_COMMAND" \
+  DNSMASQ_WEBUI_BROWSER_HOLD_APPLY_COMMAND="$HOLD_APPLY_COMMAND" \
+  DNSMASQ_WEBUI_BROWSER_LEASE_POLL_COMMAND="$LEASE_POLL_COMMAND" \
   DNSMASQ_WEBUI_BROWSER_MANUAL_RESTORE_COMMAND="$MANUAL_RESTORE_COMMAND" \
   DNSMASQ_WEBUI_BROWSER_LOG_COMMAND="$LOG_COMMAND" \
   DNSMASQ_WEBUI_BROWSER_FAULT_COMMAND="$fault_command" \
@@ -328,6 +334,8 @@ require_command sed
 [ -x "$BROWSER_DNS_QUERY" ] || fail "missing isolated DNS probe: $BROWSER_DNS_QUERY"
 [ -x "$BROWSER_RETRY_FAULT" ] || fail "missing isolated Retry fault control: $BROWSER_RETRY_FAULT"
 [ -x "$BROWSER_APPLY_FAILURE" ] || fail "missing isolated apply-failure control: $BROWSER_APPLY_FAILURE"
+[ -x "$BROWSER_HOLD_APPLY" ] || fail "missing isolated hold-apply control: $BROWSER_HOLD_APPLY"
+[ -x "$BROWSER_LEASE_POLL" ] || fail "missing isolated lease-poll control: $BROWSER_LEASE_POLL"
 [ -x "$VERIFICATION_HELPER" ] || fail "missing verification evidence helper: $VERIFICATION_HELPER"
 [ -f "$PROXY_COMPOSE" ] || fail "missing proxy fixture: $PROXY_COMPOSE"
 

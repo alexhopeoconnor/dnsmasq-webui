@@ -1,21 +1,39 @@
+@using System.Net
+@using System.Net.Sockets
 @using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig.Metadata
 <h4 class="h6 mb-2">host-record (A / AAAA)</h4>
 <div class="row g-2 align-items-end">
     <div class="col-md-3">
-        <label class="form-label small mb-0">Owner names (comma-separated)</label>
-        <input class="form-control form-control-sm" @bind="_owners" @bind:event="oninput" />
+        <label class="form-label small mb-0" for="@OwnerFieldId">Owner names (comma-separated)</label>
+        <input id="@OwnerFieldId"
+               class="form-control form-control-sm"
+               aria-invalid="@AriaInvalid(OwnerFieldId)"
+               aria-describedby="@DescribedBy(OwnerFieldId)"
+               @bind="_owners" @bind:event="oninput" />
     </div>
     <div class="col-md-2">
-        <label class="form-label small mb-0">IPv4</label>
-        <input class="form-control form-control-sm" @bind="_v4" @bind:event="oninput" placeholder="optional" />
+        <label class="form-label small mb-0" for="@IPv4FieldId">IPv4</label>
+        <input id="@IPv4FieldId"
+               class="form-control form-control-sm"
+               aria-invalid="@AriaInvalid(IPv4FieldId)"
+               aria-describedby="@DescribedBy(IPv4FieldId)"
+               @bind="_v4" @bind:event="oninput" placeholder="optional" />
     </div>
     <div class="col-md-2">
-        <label class="form-label small mb-0">IPv6</label>
-        <input class="form-control form-control-sm" @bind="_v6" @bind:event="oninput" placeholder="optional" />
+        <label class="form-label small mb-0" for="@IPv6FieldId">IPv6</label>
+        <input id="@IPv6FieldId"
+               class="form-control form-control-sm"
+               aria-invalid="@AriaInvalid(IPv6FieldId)"
+               aria-describedby="@DescribedBy(IPv6FieldId)"
+               @bind="_v6" @bind:event="oninput" placeholder="optional" />
     </div>
     <div class="col-md-2">
-        <label class="form-label small mb-0">TTL</label>
-        <input class="form-control form-control-sm" type="number" min="1" @bind="_ttl" @bind:event="oninput" placeholder="optional" />
+        <label class="form-label small mb-0" for="@TtlFieldId">TTL</label>
+        <input id="@TtlFieldId"
+               class="form-control form-control-sm"
+               aria-invalid="@AriaInvalid(TtlFieldId)"
+               aria-describedby="@DescribedBy(TtlFieldId)"
+               type="number" min="1" @bind="_ttl" @bind:event="oninput" placeholder="optional" />
     </div>
     <div class="col-md-3 d-flex gap-1">
         <button type="button" class="btn btn-sm btn-primary" @onclick="SaveAsync">Save</button>
@@ -24,10 +42,16 @@
 </div>
 @if (_error != null)
 {
-    <p class="text-danger small mt-2 mb-0">@_error</p>
+    <p id="@ErrorId" class="text-danger small mt-2 mb-0" role="alert">@_error</p>
 }
 
 @code {
+    private const string OwnerFieldId = "host-record-owners";
+    private const string IPv4FieldId = "host-record-ipv4";
+    private const string IPv6FieldId = "host-record-ipv6";
+    private const string TtlFieldId = "host-record-ttl";
+    private const string ErrorId = "host-record-error";
+
     [Parameter] public DnsRecordRow? Existing { get; set; }
     [Parameter] public EventCallback<DnsRecordEditorResult> OnSave { get; set; }
     [Parameter] public EventCallback OnCancel { get; set; }
@@ -37,6 +61,7 @@
     private string _v6 = "";
     private string _ttl = "";
     private string? _error;
+    private string? _errorFieldId;
     private string? _boundRowKey;
 
     protected override void OnParametersSet()
@@ -60,15 +85,38 @@
         }
 
         _error = null;
+        _errorFieldId = null;
     }
 
     private async Task SaveAsync()
     {
         _error = null;
+        _errorFieldId = null;
         var owners = _owners.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).ToList();
         if (owners.Count == 0)
         {
-            _error = "At least one owner name is required.";
+            SetError(OwnerFieldId, "At least one owner name is required.");
+            return;
+        }
+
+        var v4 = NormalizeAddress(_v4);
+        if (v4 != null &&
+            (!IPAddress.TryParse(v4, out var parsedV4)
+             || parsedV4.AddressFamily != AddressFamily.InterNetwork
+             || !string.Equals(parsedV4.ToString(), v4, StringComparison.Ordinal)))
+        {
+            // IPAddress.TryParse also accepts abbreviated/numeric IPv4 forms (for example
+            // 127.1). Those are ambiguous as structured field input, so require canonical
+            // dotted-quad text here without changing raw host-record parsing.
+            SetError(IPv4FieldId, "IPv4 must be a valid IPv4 address.");
+            return;
+        }
+
+        var v6 = NormalizeAddress(_v6);
+        if (v6 != null &&
+            (!IPAddress.TryParse(v6, out var parsedV6) || parsedV6.AddressFamily != AddressFamily.InterNetworkV6))
+        {
+            SetError(IPv6FieldId, "IPv6 must be a valid IPv6 address.");
             return;
         }
 
@@ -77,15 +125,13 @@
         {
             if (!int.TryParse(_ttl, out var t) || t <= 0)
             {
-                _error = "TTL must be a positive integer.";
+                SetError(TtlFieldId, "TTL must be a positive integer.");
                 return;
             }
 
             ttl = t;
         }
 
-        var v4 = string.IsNullOrWhiteSpace(_v4) ? null : _v4.Trim();
-        var v6 = string.IsNullOrWhiteSpace(_v6) ? null : _v6.Trim();
         var payload = new HostRecordPayload(owners, v4, v6, ttl);
         var isNew = Existing == null;
         var row = isNew
@@ -108,4 +154,19 @@
 
         await OnSave.InvokeAsync(new DnsRecordEditorResult(row, isNew));
     }
+
+    private void SetError(string fieldId, string message)
+    {
+        _error = message;
+        _errorFieldId = fieldId;
+    }
+
+    private static string? NormalizeAddress(string value) =>
+        string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    private string? AriaInvalid(string fieldId) =>
+        string.Equals(_errorFieldId, fieldId, StringComparison.Ordinal) ? "true" : null;
+
+    private string? DescribedBy(string fieldId) =>
+        string.Equals(_errorFieldId, fieldId, StringComparison.Ordinal) ? ErrorId : null;
 }

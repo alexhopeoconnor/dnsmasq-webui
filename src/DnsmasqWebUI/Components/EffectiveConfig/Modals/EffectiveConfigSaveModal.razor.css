@@ -1,16 +1,6 @@
-/* Keep footer buttons on one line */
+/* Footer buttons wrap on narrow viewports instead of overflowing the dialog */
 .ec-save-modal-footer {
-    flex-wrap: nowrap;
-}
-
-/* Ensure the dialog stacks above the backdrop when both are siblings inside .modal */
-.modal-dialog {
-    position: relative;
-    z-index: 1056;
-}
-
-.modal-backdrop {
-    z-index: 1050;
+    flex-wrap: wrap;
 }
 
 .ec-save-modal-body {

@@ -59,6 +59,21 @@ The standalone Playwright project is intentionally outside the normal solution t
 
 Acceptance evidence must identify the actual source commit/tree and before/after cleanliness. A focused filter is development evidence, not a full acceptance run. Preserve earlier reports and their limitations when superseding them; a later reconstruction cannot prove the original environment or change the chronology of retrospective regressions.
 
+For installed Google Chrome, set `DNSMASQ_WEBUI_BROWSER_CHANNEL=chrome` and pass
+`--skip-browser-install`. Record the actual browser version; an explicitly requested
+channel must fail if unavailable, without silently falling back to Chromium.
+Use real keyboard events for typing, caret and focus regressions: filling an input
+in one operation cannot establish that successive keystrokes retain focus.
+
+Keep DHCP render identity independent of editable values and projection occurrence
+IDs. Page-owned input buffers must survive lease polling and known row mutations.
+Preserve source provenance and recheck current editability; value-based projection
+matching must never promote an external duplicate into an editable managed row.
+DNS category filtering must preserve mounted editors. Confirm actual replacement
+of dirty editor input, and validate structured address fields without narrowing the
+valid raw dnsmasq syntax. Modal focus/lifecycle changes must retain the save flow's
+current busy-state dismissal policy and recovery behavior.
+
 ### Stop the harness
 
 ```bash

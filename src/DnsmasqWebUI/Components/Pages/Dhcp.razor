@@ -3,6 +3,7 @@
 @namespace DnsmasqWebUI.Components.Pages
 @using DnsmasqWebUI.Models.Dhcp
 @using DnsmasqWebUI.Models.Dhcp.Ui
+@using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Dhcp
 @using DnsmasqWebUI.Infrastructure.Services.Dnsmasq.Dhcp.Abstractions
 @using System.Net
 @using System.Net.Sockets
@@ -252,11 +253,11 @@ else if (_status != null)
                                     {
                                         var e = row.Entry;
                                         var editable = row.IsEditable;
-                                        <tr id="@($"dhcp-host-row-{row.EffectiveIndex}")" class="@(e.IsComment ? "table-secondary" : "") @(editable ? "" : "table-light")" @key="@row.RowKey">
+                                        <tr id="@row.RowKey" class="@(e.IsComment ? "table-secondary" : "") @(editable ? "" : "table-light")" @key="@row.RowKey">
                                             <td>
                                                 @if (editable)
                                                 {
-                                                    <input type="checkbox" class="form-check-input" checked="@_selectedHostIndices.Contains(row.EffectiveIndex)" @onchange="@(ev => ToggleHostSelected(row.EffectiveIndex, ev.Value is bool cb && cb))" />
+                                                    <input type="checkbox" class="form-check-input" id="@($"{row.RowKey}-select")" aria-label="Select host row" checked="@_selectedHostRowKeys.Contains(row.RowKey)" @onchange="@(ev => ToggleHostSelected(row.RowKey, ev.Value is bool cb && cb))" />
                                                 }
                                             </td>
                                             <td class="small dhcp-host-badges">
@@ -284,17 +285,17 @@ else if (_status != null)
                                             <td>@e.LineNumber</td>
                                             @if (editable)
                                             {
-                                                <td><input type="checkbox" class="form-check-input" checked="@(!e.IsComment)" @onchange="@(() => ToggleHostValid(row))" title="Uncheck to comment out" /></td>
+                                                <td><input type="checkbox" class="form-check-input" id="@($"{row.RowKey}-valid")" aria-label="Host line enabled" checked="@(!e.IsComment)" @onchange="@(() => ToggleHostValid(row))" title="Uncheck to comment out" /></td>
                                                 <td>
-                                                    <input class="form-control form-control-sm" list="dhcp-static-lease-dl" value="@string.Join(", ", e.MacAddresses)" @oninput="ev => OnMacInput(row, ev.Value?.ToString())" @onchange="@(() => SyncHostRow(row))" placeholder="MAC" />
+                                                    <input class="form-control form-control-sm" id="@($"{row.RowKey}-mac")" aria-label="MAC addresses" list="dhcp-static-lease-dl" value="@HostMacInput(row)" @oninput="ev => OnMacInput(row, ev.Value?.ToString())" @onchange="@(() => CommitHostMac(row))" placeholder="MAC" />
                                                 </td>
-                                                <td><input class="form-control form-control-sm" @bind="e.Name" @bind:after="@(() => SyncHostRow(row))" /></td>
-                                                <td><input class="form-control form-control-sm" @bind="e.Address" @bind:after="@(() => SyncHostRow(row))" /></td>
+                                                <td><input class="form-control form-control-sm" id="@($"{row.RowKey}-name")" aria-label="Host name" @bind="e.Name" @bind:after="@(() => SyncHostRow(row))" /></td>
+                                                <td><input class="form-control form-control-sm" id="@($"{row.RowKey}-address")" aria-label="Host address" @bind="e.Address" @bind:after="@(() => SyncHostRow(row))" /></td>
                                                 <td>
-                                                    <input class="form-control form-control-sm" list="dhcp-lease-dl" @bind="e.Lease" @bind:event="oninput" @bind:after="@(() => SyncHostRow(row))" />
+                                                    <input class="form-control form-control-sm" id="@($"{row.RowKey}-lease")" aria-label="Lease time" list="dhcp-lease-dl" value="@HostLeaseInput(row)" @oninput="ev => OnLeaseInput(row, ev.Value?.ToString())" @onchange="@(() => CommitHostLease(row))" />
                                                 </td>
-                                                <td><input type="checkbox" class="form-check-input" checked="@e.Ignore" @onchange="@(() => ToggleHostIgnore(row))" /></td>
-                                                <td><input class="form-control form-control-sm" @bind="e.Comment" @bind:after="@(() => SyncHostRow(row))" /></td>
+                                                <td><input type="checkbox" class="form-check-input" id="@($"{row.RowKey}-ignore")" aria-label="Ignore this host" checked="@e.Ignore" @onchange="@(() => ToggleHostIgnore(row))" /></td>
+                                                <td><input class="form-control form-control-sm" id="@($"{row.RowKey}-comment")" aria-label="Comment" @bind="e.Comment" @bind:after="@(() => SyncHostRow(row))" /></td>
                                                 <td class="small">@(row.LinkedLease == null ? "—" : row.LinkedLease.Timestamp.ToString("yyyy-MM-dd HH:mm:ss"))</td>
                                                 <td class="text-muted small" title="@row.SourcePath">@(string.IsNullOrEmpty(row.SourcePath) ? "—" : System.IO.Path.GetFileName(row.SourcePath))</td>
                                                 <td><button type="button" class="btn btn-sm btn-danger" @onclick="@(() => DeleteHostRow(row))"><i class="bi bi-trash" aria-hidden="true"></i></button></td>
@@ -323,7 +324,7 @@ else if (_status != null)
                     <div class="d-md-none">
                         @foreach (var group in VisibleHostGroups)
                         {
-                            <div class="card mb-3">
+                            <div class="card mb-3" @key="@group.Key">
                                 <div class="card-header py-2 dhcp-group-header-cell">
                                     <span class="fw-semibold">@group.Title</span>
                                     @if (!string.IsNullOrEmpty(group.Subtitle))
@@ -340,17 +341,17 @@ else if (_status != null)
                                             @if (editable)
                                             {
                                                 <div class="form-check mb-2">
-                                                    <input type="checkbox" class="form-check-input" checked="@_selectedHostIndices.Contains(row.EffectiveIndex)" @onchange="@(ev => ToggleHostSelected(row.EffectiveIndex, ev.Value is bool cb && cb))" id="@($"sel-{row.EffectiveIndex}")" />
-                                                    <label class="form-check-label" for="@($"sel-{row.EffectiveIndex}")">Select for bulk remove</label>
+                                                    <input type="checkbox" class="form-check-input" checked="@_selectedHostRowKeys.Contains(row.RowKey)" @onchange="@(ev => ToggleHostSelected(row.RowKey, ev.Value is bool cb && cb))" id="@($"sel-{row.RowKey}")" />
+                                                    <label class="form-check-label" for="@($"sel-{row.RowKey}")">Select for bulk remove</label>
                                                 </div>
                                             }
                                             <div class="small text-muted">#@e.LineNumber</div>
                                             @if (editable)
                                             {
-                                                <input class="form-control form-control-sm mb-1" list="dhcp-static-lease-dl-m" value="@string.Join(", ", e.MacAddresses)" @oninput="ev => OnMacInput(row, ev.Value?.ToString())" @onchange="@(() => SyncHostRow(row))" />
-                                                <input class="form-control form-control-sm mb-1" @bind="e.Name" @bind:after="@(() => SyncHostRow(row))" />
-                                                <input class="form-control form-control-sm mb-1" @bind="e.Address" @bind:after="@(() => SyncHostRow(row))" />
-                                                <input class="form-control form-control-sm mb-1" list="dhcp-lease-dl-m" @bind="e.Lease" @bind:event="oninput" @bind:after="@(() => SyncHostRow(row))" />
+                                                <input class="form-control form-control-sm mb-1" id="@($"{row.RowKey}-mac-m")" aria-label="MAC addresses" list="dhcp-static-lease-dl-m" value="@HostMacInput(row)" @oninput="ev => OnMacInput(row, ev.Value?.ToString())" @onchange="@(() => CommitHostMac(row))" placeholder="MAC" />
+                                                <input class="form-control form-control-sm mb-1" id="@($"{row.RowKey}-name-m")" aria-label="Host name" @bind="e.Name" @bind:after="@(() => SyncHostRow(row))" />
+                                                <input class="form-control form-control-sm mb-1" id="@($"{row.RowKey}-address-m")" aria-label="Host address" @bind="e.Address" @bind:after="@(() => SyncHostRow(row))" />
+                                                <input class="form-control form-control-sm mb-1" id="@($"{row.RowKey}-lease-m")" aria-label="Lease time" list="dhcp-lease-dl-m" value="@HostLeaseInput(row)" @oninput="ev => OnLeaseInput(row, ev.Value?.ToString())" @onchange="@(() => CommitHostLease(row))" />
                                                 <button type="button" class="btn btn-sm btn-danger" @onclick="@(() => DeleteHostRow(row))">Delete</button>
                                             }
                                             else
@@ -476,8 +477,8 @@ else if (_status != null)
                                     <input class="form-check-input" type="checkbox" id="dhcp-enable-tftp" checked="@GetEnableTftp()" @onchange="OnEnableTftpChanged" />
                                     <label class="form-check-label" for="dhcp-enable-tftp">enable-tftp</label>
                                 </div>
-                                <label class="form-label small">tftp-root</label>
-                                <input class="form-control form-control-sm mb-2" value="@GetTftpRoot()" @onchange="OnTftpRootChanged" />
+                                <label class="form-label small" for="dhcp-tftp-root">tftp-root</label>
+                                <input class="form-control form-control-sm mb-2" id="dhcp-tftp-root" value="@GetTftpRoot()" @onchange="OnTftpRootChanged" />
                             }
                             else
                             {
@@ -494,19 +495,19 @@ else if (_status != null)
                             <p class="small text-muted mb-2">Manage <code>dhcp-boot</code>, <code>pxe-service</code>, <code>dhcp-option-pxe</code> in the advanced editor, or append below when TFTP is supported.</p>
                             @if (pageState.TftpAvailable)
                             {
-                                <label class="form-label small">Append dhcp-boot value</label>
+                                <label class="form-label small" for="dhcp-boot-append">Append dhcp-boot</label>
                                 <div class="input-group input-group-sm mb-2">
-                                    <input class="form-control font-monospace" @bind="_tftpBootAppend" @bind:event="oninput" @bind:after="UpdateTftpEditorDirtyFromInputs" />
+                                    <input class="form-control font-monospace" id="dhcp-boot-append" @bind="_tftpBootAppend" @bind:event="oninput" @bind:after="UpdateTftpEditorDirtyFromInputs" />
                                     <button type="button" class="btn btn-outline-primary" @onclick="AppendDhcpBoot">Add</button>
                                 </div>
-                                <label class="form-label small">Append pxe-service value</label>
+                                <label class="form-label small" for="pxe-service-append">Append pxe-service</label>
                                 <div class="input-group input-group-sm mb-2">
-                                    <input class="form-control font-monospace" @bind="_pxeServiceAppend" @bind:event="oninput" @bind:after="UpdateTftpEditorDirtyFromInputs" />
+                                    <input class="form-control font-monospace" id="pxe-service-append" @bind="_pxeServiceAppend" @bind:event="oninput" @bind:after="UpdateTftpEditorDirtyFromInputs" />
                                     <button type="button" class="btn btn-outline-primary" @onclick="AppendPxeService">Add</button>
                                 </div>
-                                <label class="form-label small">Append dhcp-option-pxe value</label>
+                                <label class="form-label small" for="dhcp-option-pxe-append">Append dhcp-option-pxe</label>
                                 <div class="input-group input-group-sm">
-                                    <input class="form-control font-monospace" @bind="_dhcpOptionPxeAppend" @bind:event="oninput" @bind:after="UpdateTftpEditorDirtyFromInputs" />
+                                    <input class="form-control font-monospace" id="dhcp-option-pxe-append" @bind="_dhcpOptionPxeAppend" @bind:event="oninput" @bind:after="UpdateTftpEditorDirtyFromInputs" />
                                     <button type="button" class="btn btn-outline-primary" @onclick="AppendDhcpOptionPxe">Add</button>
                                 </div>
                             }
@@ -668,7 +669,10 @@ else if (_status != null)
     private string _hostSearch = "";
     private string _hostSourcePathFilter = "";
     private bool _readEthersEnabled;
-    private readonly HashSet<int> _selectedHostIndices = new();
+    private readonly DhcpHostEditorState _hostEditors = new();
+    private readonly HashSet<string> _selectedHostRowKeys = new(StringComparer.Ordinal);
+    private bool _hostMutationInFlight;
+    private bool _hadPendingDhcpHostChange;
     private string _leaseFilterKeyword = "";
     private bool _leasesLoading;
     private Timer? _leasesRefreshTimer;
@@ -793,7 +797,7 @@ else if (_status != null)
     }
 
     private void UpdateLocalUnsavedWork() =>
-        _localUnsavedWork?.SetDirty(_tftpEditorDirty);
+        _localUnsavedWork?.SetDirty(_tftpEditorDirty || _hostEditors.HasUnsavedInput);
 
     private void UpdateTftpEditorDirtyFromInputs()
     {
@@ -840,13 +844,30 @@ else if (_status != null)
         }
     }
 
+    private bool HasPendingDhcpHostChange() =>
+        Session.Draft.PendingChanges.OfType<PendingOptionChange>().Any(change =>
+            string.Equals(change.SectionId, EffectiveConfigSections.SectionDhcp, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(change.OptionName, DnsmasqConfKeys.DhcpHost, StringComparison.OrdinalIgnoreCase));
+
     private void RefreshStaticHostsFromSession()
     {
         if (_status == null) return;
+
+        var hasPendingHostChange = HasPendingDhcpHostChange();
+        if (_hadPendingDhcpHostChange && !hasPendingHostChange && !_hostMutationInFlight)
+        {
+            // Shared Save/Discard/session-clear, not a local keystroke returning to baseline.
+            _hostEditors.ClearLocalInput();
+        }
+
+        _hadPendingDhcpHostChange = hasPendingHostChange;
         var values = PageEditor.GetEffectiveMultiValues(_status, DhcpHostField).ToList();
         _readEthersEnabled = GetEffectiveDhcpFlag(DnsmasqConfKeys.ReadEthers);
-        _unifiedHostRows = DhcpProjection.BuildHostRows(_status, values, _dhcpHostHandler, _leases).ToList();
+        var projected = DhcpProjection.BuildHostRows(_status, values, _dhcpHostHandler, _leases);
+        _hostEditors.Reconcile(projected);
+        _unifiedHostRows = _hostEditors.ToPageRows().ToList();
         InvalidateHostGroupsCache();
+        UpdateLocalUnsavedWork();
     }
 
     private bool GetEffectiveDhcpFlag(string optionName) =>
@@ -922,37 +943,58 @@ else if (_status != null)
     private bool IsCurrentLoad(CancellationTokenSource request) =>
         !_disposed && !request.IsCancellationRequested && ReferenceEquals(_activeLoadCts, request);
 
-    private int ManagedSelectionInGroup(DhcpHostPageGroup group)
-    {
-        var set = new HashSet<int>(group.Rows.Where(r => r.IsEditable).Select(r => r.EffectiveIndex));
-        return _selectedHostIndices.Count(i => set.Contains(i));
-    }
+    private string HostMacInput(DhcpHostPageRow row) =>
+        _hostEditors.TryGet(row.RowKey, out var editor)
+            ? editor.RawMac
+            : string.Join(", ", row.Entry.MacAddresses);
 
-    private void ToggleHostSelected(int effectiveIndex, bool selected)
+    private string HostLeaseInput(DhcpHostPageRow row) =>
+        _hostEditors.TryGet(row.RowKey, out var editor)
+            ? editor.RawLease
+            : row.Entry.Lease ?? "";
+
+    private int ManagedSelectionInGroup(DhcpHostPageGroup group) =>
+        group.Rows.Count(row => row.IsEditable && _selectedHostRowKeys.Contains(row.RowKey));
+
+    private void ToggleHostSelected(string rowKey, bool selected)
     {
-        if (selected) _selectedHostIndices.Add(effectiveIndex);
-        else _selectedHostIndices.Remove(effectiveIndex);
+        if (selected) _selectedHostRowKeys.Add(rowKey);
+        else _selectedHostRowKeys.Remove(rowKey);
     }
 
     /// <summary>
-    /// Managed host checkboxes use list indices. After lines are removed, remap selection so indices
-    /// still point at the same rows (and bulk delete cannot target wrong lines).
+    /// Establish the exact projection expected by a page-known mutation. This lets reconciliation
+    /// follow the surviving row through a projection relabel without guessing for unknown refreshes.
     /// </summary>
-    private void RemapHostSelectionAfterRemovals(IReadOnlyCollection<int> removedIndices) =>
-        DhcpManagedHostSelection.RemapAfterRemovals(_selectedHostIndices, removedIndices);
+    private void PrepareKnownProjection(IReadOnlyList<string> finalValues, IReadOnlyCollection<int>? removedIndices = null)
+    {
+        var removed = removedIndices ?? Array.Empty<int>();
+        foreach (var editor in _hostEditors.Rows)
+        {
+            if (editor.EffectiveIndex < 0)
+                continue;
+
+            var nextIndex = editor.EffectiveIndex - removed.Count(index => index < editor.EffectiveIndex);
+            if (nextIndex < 0 || nextIndex >= finalValues.Count)
+                continue;
+            if (string.Equals(finalValues[nextIndex], editor.ValueString, StringComparison.Ordinal))
+                _hostEditors.ExpectProjection(editor.RowKey, nextIndex, finalValues[nextIndex]);
+        }
+    }
 
     private async Task BulkDeleteSelectedInGroupAsync(DhcpHostPageGroup group)
     {
         if (_status == null) return;
-        var inGroup = new HashSet<int>(group.Rows.Where(r => r.IsEditable).Select(r => r.EffectiveIndex));
-        var toRemove = _selectedHostIndices.Where(inGroup.Contains).OrderByDescending(i => i).ToList();
-        if (toRemove.Count == 0) return;
+        var selected = group.Rows
+            .Where(row => row.IsEditable && _selectedHostRowKeys.Contains(row.RowKey))
+            .ToList();
+        if (selected.Count == 0) return;
 
         var module = await JSRuntime.InvokeAsyncSafe<IJSObjectReference>("import", default, "./js/dialog.js");
         if (module == null) return;
         try
         {
-            var ok = await module.InvokeAsyncSafe<bool>("confirmMessage", $"Remove {toRemove.Count} static host line(s) from the managed file?");
+            var ok = await module.InvokeAsyncSafe<bool>("confirmMessage", $"Remove {selected.Count} static host line(s) from the managed file?");
             if (ok != true) return;
         }
         finally
@@ -960,93 +1002,238 @@ else if (_status != null)
             await module.DisposeAsyncSafe();
         }
 
-        var list = PageEditor.GetEffectiveMultiValues(_status, DhcpHostField).ToList();
-        foreach (var idx in toRemove)
+        _hostMutationInFlight = true;
+        try
         {
-            if (idx >= 0 && idx < list.Count)
-                list.RemoveAt(idx);
-        }
+            var list = PageEditor.GetEffectiveMultiValues(_status, DhcpHostField).ToList();
+            var removals = new List<(string RowKey, int Index)>();
+            foreach (var row in selected)
+            {
+                if (!_hostEditors.TryGet(row.RowKey, out var editor) || !editor.IsEditable)
+                {
+                    RefreshStaticHostsFromSession();
+                    return;
+                }
 
-        PageEditor.ReplaceMultiValues(_status, DhcpHostField, list);
-        RemapHostSelectionAfterRemovals(toRemove);
-        RefreshStaticHostsFromSession();
-        StateHasChanged();
+                var index = editor.EffectiveIndex;
+                if (index < 0 || index >= list.Count ||
+                    !string.Equals(list[index], editor.ValueString, StringComparison.Ordinal))
+                {
+                    RefreshStaticHostsFromSession();
+                    StateHasChanged();
+                    return;
+                }
+
+                removals.Add((editor.RowKey, index));
+            }
+
+            var removedIndices = removals.Select(removal => removal.Index).Distinct().OrderBy(index => index).ToList();
+            foreach (var removal in removals)
+                _hostEditors.Remove(removal.RowKey);
+            foreach (var index in removedIndices.OrderByDescending(index => index))
+                list.RemoveAt(index);
+
+            PrepareKnownProjection(list, removedIndices);
+            using (Session.BeginUpdate())
+            {
+                PageEditor.ReplaceMultiValues(_status, DhcpHostField, list);
+            }
+
+            foreach (var removal in removals)
+                _selectedHostRowKeys.Remove(removal.RowKey);
+            RefreshStaticHostsFromSession();
+            StateHasChanged();
+        }
+        finally
+        {
+            _hostMutationInFlight = false;
+        }
     }
 
     private void ToggleHostValid(DhcpHostPageRow row)
     {
-        row.Entry.IsComment = !row.Entry.IsComment;
+        if (!_hostEditors.TryGet(row.RowKey, out var editor)) return;
+        editor.Entry.IsComment = !editor.Entry.IsComment;
         SyncHostRow(row);
     }
 
     private void ToggleHostIgnore(DhcpHostPageRow row)
     {
-        row.Entry.Ignore = !row.Entry.Ignore;
+        if (!_hostEditors.TryGet(row.RowKey, out var editor)) return;
+        editor.Entry.Ignore = !editor.Entry.Ignore;
         SyncHostRow(row);
     }
 
-    private void SyncHostRow(DhcpHostPageRow row)
+    private void SyncHostRow(DhcpHostPageRow row) => StageHostRow(row);
+
+    private void StageHostRow(DhcpHostPageRow row)
     {
         if (_status == null || !row.IsEditable) return;
-        var list = PageEditor.GetEffectiveMultiValues(_status, DhcpHostField).ToList();
-        var idx = row.EffectiveIndex;
-        if (idx < 0 || idx >= list.Count) return;
-        list[idx] = _dhcpHostHandler.SerializeValue(row.Entry);
-        PageEditor.ReplaceMultiValues(_status, DhcpHostField, list);
-        RefreshStaticHostsFromSession();
-        StateHasChanged();
+        if (!_hostEditors.TryGet(row.RowKey, out var editor) || !editor.IsEditable) return;
+
+        _hostMutationInFlight = true;
+        try
+        {
+            var list = PageEditor.GetEffectiveMultiValues(_status, DhcpHostField).ToList();
+            var index = editor.EffectiveIndex;
+            if (index < 0 || index >= list.Count ||
+                !string.Equals(list[index], editor.ValueString, StringComparison.Ordinal))
+            {
+                RefreshStaticHostsFromSession();
+                return;
+            }
+
+            var serialized = _dhcpHostHandler.SerializeValue(editor.Entry);
+            list[index] = serialized;
+            editor.ValueString = serialized;
+            PrepareKnownProjection(list);
+            using (Session.BeginUpdate())
+            {
+                PageEditor.ReplaceMultiValues(_status, DhcpHostField, list);
+            }
+
+            RefreshStaticHostsFromSession();
+            StateHasChanged();
+        }
+        finally
+        {
+            _hostMutationInFlight = false;
+        }
     }
 
     private void OnMacInput(DhcpHostPageRow row, string? value)
     {
-        row.Entry.MacAddresses = value?.Split(',').Select(s => s.Trim()).Where(s => s.Length > 0).ToList() ?? new List<string>();
-        TryFillFromLeaseByMac(row, value);
-        SyncHostRow(row);
+        if (!_hostEditors.TryGet(row.RowKey, out var editor)) return;
+        editor.RawMac = value ?? "";
+        editor.HasLocalInput = true;
+        editor.Entry.MacAddresses = SplitMacTokens(editor.RawMac);
+        StageHostRow(row);
+        UpdateLocalUnsavedWork();
+        StateHasChanged();
     }
 
-    private void TryFillFromLeaseByMac(DhcpHostPageRow row, string? value)
+    private void OnLeaseInput(DhcpHostPageRow row, string? value)
+    {
+        if (!_hostEditors.TryGet(row.RowKey, out var editor)) return;
+        editor.RawLease = value ?? "";
+        editor.HasLocalInput = true;
+        editor.Entry.Lease = editor.RawLease;
+        StageHostRow(row);
+        UpdateLocalUnsavedWork();
+        StateHasChanged();
+    }
+
+    private void CommitHostMac(DhcpHostPageRow row)
+    {
+        if (!_hostEditors.TryGet(row.RowKey, out var editor)) return;
+        editor.Entry.MacAddresses = SplitMacTokens(editor.RawMac);
+        TryFillFromLeaseByMac(editor.Entry, editor.RawMac);
+        editor.RawMac = editor.CanonicalMac;
+        editor.RawLease = editor.CanonicalLease;
+        editor.HasLocalInput = false;
+        StageHostRow(row);
+        UpdateLocalUnsavedWork();
+        StateHasChanged();
+    }
+
+    private void CommitHostLease(DhcpHostPageRow row)
+    {
+        if (!_hostEditors.TryGet(row.RowKey, out var editor)) return;
+        editor.Entry.Lease = editor.RawLease;
+        editor.RawLease = editor.Entry.Lease ?? "";
+        editor.HasLocalInput = !string.Equals(editor.RawMac, editor.CanonicalMac, StringComparison.Ordinal);
+        StageHostRow(row);
+        UpdateLocalUnsavedWork();
+        StateHasChanged();
+    }
+
+    private static List<string> SplitMacTokens(string? value) =>
+        value?.Split(',').Select(token => token.Trim()).Where(token => token.Length > 0).ToList()
+        ?? new List<string>();
+
+    private void TryFillFromLeaseByMac(DhcpHostEntry entry, string? value)
     {
         if (string.IsNullOrWhiteSpace(value) || _leases == null) return;
         var mac = value.Trim();
         if (mac.Contains(',')) return;
         var lease = _leases.FirstOrDefault(l => string.Equals(l.Mac, mac, StringComparison.OrdinalIgnoreCase));
         if (lease == null) return;
-        row.Entry.Name = lease.Name ?? "";
-        row.Entry.Address = lease.Address ?? "";
-        row.Entry.Lease = "infinite";
+        entry.Name = lease.Name ?? "";
+        entry.Address = lease.Address ?? "";
+        entry.Lease = "infinite";
     }
 
     private void DeleteHostRow(DhcpHostPageRow row)
     {
         if (_status == null || !row.IsEditable) return;
-        var list = PageEditor.GetEffectiveMultiValues(_status, DhcpHostField).ToList();
-        if (row.EffectiveIndex < 0 || row.EffectiveIndex >= list.Count) return;
-        var removedAt = row.EffectiveIndex;
-        list.RemoveAt(removedAt);
-        PageEditor.ReplaceMultiValues(_status, DhcpHostField, list);
-        RemapHostSelectionAfterRemovals(new[] { removedAt });
-        RefreshStaticHostsFromSession();
-        StateHasChanged();
+        if (!_hostEditors.TryGet(row.RowKey, out var editor) || !editor.IsEditable) return;
+
+        _hostMutationInFlight = true;
+        try
+        {
+            var list = PageEditor.GetEffectiveMultiValues(_status, DhcpHostField).ToList();
+            var removedAt = editor.EffectiveIndex;
+            if (removedAt < 0 || removedAt >= list.Count ||
+                !string.Equals(list[removedAt], editor.ValueString, StringComparison.Ordinal))
+            {
+                RefreshStaticHostsFromSession();
+                return;
+            }
+
+            _hostEditors.Remove(editor.RowKey);
+            _selectedHostRowKeys.Remove(editor.RowKey);
+            list.RemoveAt(removedAt);
+            PrepareKnownProjection(list, new[] { removedAt });
+            using (Session.BeginUpdate())
+            {
+                PageEditor.ReplaceMultiValues(_status, DhcpHostField, list);
+            }
+
+            RefreshStaticHostsFromSession();
+            StateHasChanged();
+        }
+        finally
+        {
+            _hostMutationInFlight = false;
+        }
     }
 
     private void AddHost()
     {
         if (_status == null) return;
-        var nextAddress = GetNextAvailableAddress();
-        var entry = new DhcpHostEntry
+        _hostMutationInFlight = true;
+        try
         {
-            Id = "new:" + Guid.NewGuid().ToString("N"),
-            LineNumber = 0,
-            MacAddresses = new List<string>(),
-            Extra = new List<string>(),
-            Name = "*",
-            Address = nextAddress,
-            IsEditable = true
-        };
-        PageEditor.AppendMultiValue(_status, DhcpHostField, _dhcpHostHandler.SerializeValue(entry));
-        PageEditor.Activate(DhcpHostField);
-        RefreshStaticHostsFromSession();
-        StateHasChanged();
+            PageEditor.EnsureEditMode();
+            var nextAddress = GetNextAvailableAddress();
+            var entry = new DhcpHostEntry
+            {
+                Id = "new:" + Guid.NewGuid().ToString("N"),
+                LineNumber = 0,
+                MacAddresses = new List<string>(),
+                Extra = new List<string>(),
+                Name = "*",
+                Address = nextAddress,
+                IsEditable = true
+            };
+            var value = _dhcpHostHandler.SerializeValue(entry);
+            using (Session.BeginUpdate())
+            {
+                var editor = _hostEditors.AddDraft(value, entry, _status.ManagedFilePath);
+                PageEditor.AppendMultiValue(_status, DhcpHostField, value);
+                var list = PageEditor.GetEffectiveMultiValues(_status, DhcpHostField).ToList();
+                if (list.Count > 0)
+                    _hostEditors.ExpectProjection(editor.RowKey, list.Count - 1, list[^1]);
+                PageEditor.Activate(DhcpHostField);
+            }
+
+            RefreshStaticHostsFromSession();
+            StateHasChanged();
+        }
+        finally
+        {
+            _hostMutationInFlight = false;
+        }
     }
 
     private string? GetNextAvailableAddress()
@@ -1097,24 +1284,42 @@ else if (_status != null)
     private void AddStaticFromLeaseCore(LeaseEntry lease, bool ignore)
     {
         if (_status == null) return;
-        var entry = new DhcpHostEntry
+        _hostMutationInFlight = true;
+        try
         {
-            Id = "new:" + Guid.NewGuid().ToString("N"),
-            LineNumber = 0,
-            IsComment = false,
-            IsDeleted = false,
-            Ignore = ignore,
-            MacAddresses = string.IsNullOrEmpty(lease.Mac) ? new List<string>() : new List<string> { lease.Mac },
-            Name = lease.Name ?? "",
-            Address = lease.Address ?? "",
-            Lease = "infinite",
-            Extra = new List<string>(),
-            Comment = null
-        };
-        PageEditor.AppendMultiValue(_status, DhcpHostField, _dhcpHostHandler.SerializeValue(entry));
-        PageEditor.Activate(DhcpHostField);
-        RefreshStaticHostsFromSession();
-        StateHasChanged();
+            PageEditor.EnsureEditMode();
+            var entry = new DhcpHostEntry
+            {
+                Id = "new:" + Guid.NewGuid().ToString("N"),
+                LineNumber = 0,
+                IsComment = false,
+                IsDeleted = false,
+                Ignore = ignore,
+                MacAddresses = string.IsNullOrEmpty(lease.Mac) ? new List<string>() : new List<string> { lease.Mac },
+                Name = lease.Name ?? "",
+                Address = lease.Address ?? "",
+                Lease = "infinite",
+                Extra = new List<string>(),
+                Comment = null
+            };
+            var value = _dhcpHostHandler.SerializeValue(entry);
+            using (Session.BeginUpdate())
+            {
+                var editor = _hostEditors.AddDraft(value, entry, _status.ManagedFilePath);
+                PageEditor.AppendMultiValue(_status, DhcpHostField, value);
+                var list = PageEditor.GetEffectiveMultiValues(_status, DhcpHostField).ToList();
+                if (list.Count > 0)
+                    _hostEditors.ExpectProjection(editor.RowKey, list.Count - 1, list[^1]);
+                PageEditor.Activate(DhcpHostField);
+            }
+
+            RefreshStaticHostsFromSession();
+            StateHasChanged();
+        }
+        finally
+        {
+            _hostMutationInFlight = false;
+        }
     }
 
     private void JumpToStaticForLease(LeaseEntry lease)

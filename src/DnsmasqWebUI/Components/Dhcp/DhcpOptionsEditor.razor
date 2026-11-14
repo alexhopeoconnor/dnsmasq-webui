@@ -11,8 +11,8 @@
         </div>
         <div class="row g-2 align-items-end mb-3">
             <div class="col-md-3">
-                <label class="form-label small mb-0">Preset</label>
-                <select class="form-select form-select-sm" @bind="_presetKey" @bind:after="UpdateDirtyFromInputs">
+                <label class="form-label small mb-0" for="dhcp-option-preset">Preset</label>
+                <select class="form-select form-select-sm" id="dhcp-option-preset" @bind="_presetKey" @bind:after="UpdateDirtyFromInputs">
                     @foreach (var preset in DhcpOptionPresets.All)
                     {
                         <option value="@preset.Key">@preset.Label</option>
@@ -20,20 +20,20 @@
                 </select>
             </div>
             <div class="col-md-4">
-                <label class="form-label small mb-0">Prefix (optional, e.g. tag:guest)</label>
-                <input class="form-control form-control-sm" placeholder="tag:guest" @bind="_prefix" @bind:event="oninput" @bind:after="UpdateDirtyFromInputs" />
+                <label class="form-label small mb-0" for="dhcp-option-prefix">Prefix (optional, e.g. tag:guest)</label>
+                <input class="form-control form-control-sm" id="dhcp-option-prefix" placeholder="tag:guest" @bind="_prefix" @bind:event="oninput" @bind:after="UpdateDirtyFromInputs" />
             </div>
             <div class="col-md-3">
-                <label class="form-label small mb-0">Values (comma-separated)</label>
-                <input class="form-control form-control-sm" placeholder="192.168.1.1" @bind="_values" @bind:event="oninput" @bind:after="UpdateDirtyFromInputs" />
+                <label class="form-label small mb-0" for="dhcp-option-values">Values (comma-separated)</label>
+                <input class="form-control form-control-sm" id="dhcp-option-values" placeholder="192.168.1.1" @bind="_values" @bind:event="oninput" @bind:after="UpdateDirtyFromInputs" />
             </div>
             <div class="col-md-2">
                 <button type="button" class="btn btn-sm btn-primary w-100" @onclick="AppendFromPreset">Add</button>
             </div>
         </div>
-        <label class="form-label small">Custom raw line (advanced)</label>
+        <label class="form-label small" for="dhcp-option-custom-raw">Custom raw line (advanced)</label>
         <div class="input-group input-group-sm mb-3">
-            <input class="form-control font-monospace" placeholder="option:router,192.168.1.1" @bind="_customRaw" @bind:event="oninput" @bind:after="UpdateDirtyFromInputs" />
+            <input class="form-control font-monospace" id="dhcp-option-custom-raw" placeholder="option:router,192.168.1.1" @bind="_customRaw" @bind:event="oninput" @bind:after="UpdateDirtyFromInputs" />
             <button type="button" class="btn btn-outline-primary" @onclick="AppendCustom">Append</button>
         </div>
         @if (_dirty)

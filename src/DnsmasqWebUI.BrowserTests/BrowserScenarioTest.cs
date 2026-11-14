@@ -49,15 +49,25 @@ public abstract class BrowserScenarioTest : IAsyncLifetime
             try
             {
                 _playwright = await Playwright.CreateAsync();
-                _browser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions { Headless = true });
+                _browser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+                {
+                    Headless = true,
+                    Channel = Settings.BrowserChannel
+                });
             }
             catch (PlaywrightException ex)
             {
                 await DisposeBrowserAsync();
+                var guidance = Settings.BrowserChannel == null
+                    ? "Build this project, run its Playwright install command for Chromium, then retry " +
+                      "the explicitly enabled browser suite."
+                    : $"The explicitly requested browser channel '{Settings.BrowserChannel}' was unavailable. " +
+                      "Install that browser channel or unset DNSMASQ_WEBUI_BROWSER_CHANNEL; no fallback channel is used.";
                 throw new InvalidOperationException(
-                    "Chromium could not launch. Build this project, run its Playwright install command " +
-                    "for Chromium, then retry the explicitly enabled browser suite.", ex);
+                    $"Chromium could not launch with the requested settings. {guidance}", ex);
             }
+
+            await WriteBrowserMetadataAsync();
 
             try
             {
@@ -185,6 +195,32 @@ public abstract class BrowserScenarioTest : IAsyncLifetime
             .Replace("{action}", ShellQuote(action), StringComparison.Ordinal));
     }
 
+    protected Task ControlHoldApplyAsync(string action)
+    {
+        var command = Settings.HoldApplyCommand;
+        if (string.IsNullOrWhiteSpace(command))
+        {
+            throw new InvalidOperationException(
+                "The busy-save browser scenario requires DNSMASQ_WEBUI_BROWSER_HOLD_APPLY_COMMAND.");
+        }
+
+        return RunCommandAsync(command.Replace("{action}", ShellQuote(action), StringComparison.Ordinal));
+    }
+
+    protected Task ControlLeasePollFixtureAsync(string action, string name, string address)
+    {
+        var command = Settings.LeasePollCommand;
+        if (string.IsNullOrWhiteSpace(command))
+        {
+            throw new InvalidOperationException(
+                "The lease-poll browser scenario requires DNSMASQ_WEBUI_BROWSER_LEASE_POLL_COMMAND.");
+        }
+
+        var interpolated = Interpolate(command, name, address)
+            .Replace("{action}", ShellQuote(action), StringComparison.Ordinal);
+        return RunCommandAsync(interpolated);
+    }
+
     protected void RequireExpectedPathBase()
     {
         if (Settings.ExpectedPathBase == null)
@@ -202,6 +238,30 @@ public abstract class BrowserScenarioTest : IAsyncLifetime
         var matches = string.Equals(actualPath, expected, StringComparison.Ordinal) ||
                       actualPath.StartsWith(expected + "/", StringComparison.Ordinal);
         Xunit.Assert.True(matches, $"Expected '{actualPath}' to be served below path base '{expected}'.");
+    }
+
+    private async Task WriteBrowserMetadataAsync()
+    {
+        var artifactDirectory = _artifactDirectory;
+        if (artifactDirectory == null)
+            return;
+
+        // Record the browser actually used for every scenario, including successful ones. The
+        // requested channel is explicit so an acceptance report can distinguish the bundled
+        // Chromium from a caller-selected system browser.
+        var metadata = new
+        {
+            CapturedAtUtc = DateTimeOffset.UtcNow,
+            Scenario = GetType().Name,
+            Target = Settings.Target.ToString(),
+            ExpectedPathBase = Settings.ExpectedPathBase,
+            TimeoutSeconds = Settings.Timeout.TotalSeconds,
+            RequestedChannel = Settings.BrowserChannel,
+            ActualBrowserVersion = _browser?.Version
+        };
+        await File.WriteAllTextAsync(
+            Path.Combine(artifactDirectory, "browser.json"),
+            JsonSerializer.Serialize(metadata, new JsonSerializerOptions { WriteIndented = true }));
     }
 
     private async Task CaptureFailureAsync()
@@ -232,7 +292,8 @@ public abstract class BrowserScenarioTest : IAsyncLifetime
             ActualUrl = page.Url,
             Settings.ExpectedPathBase,
             TimeoutSeconds = Settings.Timeout.TotalSeconds,
-            BrowserVersion = _browser?.Version
+            RequestedChannel = Settings.BrowserChannel,
+            ActualBrowserVersion = _browser?.Version
         };
         await IgnoreCaptureFailureAsync(() =>
             File.WriteAllTextAsync(

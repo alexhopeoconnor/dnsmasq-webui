@@ -1,7 +1,9 @@
 using Bunit;
 using DnsmasqWebUI.Components.EffectiveConfig;
+using DnsmasqWebUI.Components.Shared;
 using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig;
 using DnsmasqWebUI.Models.Dnsmasq.EffectiveConfig;
+using Microsoft.AspNetCore.Components;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace DnsmasqWebUI.Tests.Components.EffectiveConfig;
@@ -188,6 +190,65 @@ public class EffectiveConfigSaveModalTests
         Assert.Single(session.Draft.PendingChanges);
     }
 
+    [Theory]
+    [InlineData(EffectiveConfigSaveFlow.SaveUiState.Saving)]
+    [InlineData(EffectiveConfigSaveFlow.SaveUiState.RestoreInProgress)]
+    public async Task BusySaveModal_RejectsDismissUntilCurrentStateAllowsClose(
+        EffectiveConfigSaveFlow.SaveUiState busyState)
+    {
+        using var context = new BunitContext();
+        var session = SessionWithPendingChange();
+        var closeCalls = 0;
+        var onClose = EventCallback.Factory.Create(this, () => closeCalls++);
+
+        var modal = Render(
+            context,
+            session,
+            busyState,
+            onClose: onClose);
+        var native = modal.FindComponent<NativeModal>();
+
+        await modal.InvokeAsync(() => native.Instance.OnDismissRequestedAsync());
+        Assert.Equal(0, closeCalls);
+        Assert.NotNull(modal.Find(".ec-save-modal-loading"));
+        Assert.True(modal.Find("button[aria-label='Close']").HasAttribute("disabled"));
+        Assert.Empty(modal.FindAll(".ec-save-modal-footer button"));
+
+        // The dialog stays busy: the heading is still present and focusable while
+        // every footer control has been replaced by the busy state.
+        var heading = modal.Find("#ec-save-modal-title");
+        Assert.Equal("-1", heading.GetAttribute("tabindex"));
+        Assert.True(heading.HasAttribute("data-modal-initial-focus"));
+
+        modal.Render(parameters => parameters
+            .Add(p => p.PendingChanges, session.Draft.PendingChanges)
+            .Add(p => p.Session, session)
+            .Add(p => p.SaveState, EffectiveConfigSaveFlow.SaveUiState.Review)
+            .Add(p => p.OnClose, onClose));
+        await modal.InvokeAsync(() =>
+            modal.FindComponent<NativeModal>().Instance.OnDismissRequestedAsync());
+        Assert.Equal(1, closeCalls);
+    }
+
+    [Fact]
+    public void ReviewModal_UsesNativeDialogAndPutsInitialFocusOnHeadingNotSave()
+    {
+        using var context = new BunitContext();
+        var session = SessionWithPendingChange();
+
+        var modal = Render(context, session, EffectiveConfigSaveFlow.SaveUiState.Review);
+
+        var dialog = modal.Find("dialog");
+        Assert.Equal("ec-save-modal-title", dialog.GetAttribute("aria-labelledby"));
+        var heading = modal.Find("#ec-save-modal-title");
+        Assert.Equal("-1", heading.GetAttribute("tabindex"));
+        Assert.True(heading.HasAttribute("data-modal-initial-focus"));
+
+        var save = modal.FindAll("button").Single(button => button.TextContent.Trim() == "Save");
+        Assert.True(save.HasAttribute("data-modal-primary"));
+        Assert.False(save.HasAttribute("data-modal-initial-focus"));
+    }
+
     private static EffectiveConfigEditSession SessionWithPendingChange()
     {
         var session = new EffectiveConfigEditSession(null!);
@@ -200,15 +261,24 @@ public class EffectiveConfigSaveModalTests
         EffectiveConfigEditSession session,
         EffectiveConfigSaveFlow.SaveUiState state,
         EffectiveConfigSaveResult? saveResult = null,
-        EffectiveConfigRestoreResult? restoreResult = null)
+        EffectiveConfigRestoreResult? restoreResult = null,
+        EventCallback onClose = default)
     {
         context.Services.AddLogging();
-        return context.Render<EffectiveConfigSaveModal>(parameters => parameters
-            .Add(p => p.PendingChanges, session.Draft.PendingChanges)
-            .Add(p => p.Session, session)
-            .Add(p => p.SaveState, state)
-            .Add(p => p.SaveResult, saveResult)
-            .Add(p => p.RestoreResult, restoreResult));
+        context.JSInterop.SetupModule("./js/dialog.js").Mode = JSRuntimeMode.Loose;
+
+        return context.Render<EffectiveConfigSaveModal>(parameters =>
+        {
+            parameters
+                .Add(p => p.PendingChanges, session.Draft.PendingChanges)
+                .Add(p => p.Session, session)
+                .Add(p => p.SaveState, state)
+                .Add(p => p.SaveResult, saveResult)
+                .Add(p => p.RestoreResult, restoreResult);
+
+            if (onClose.HasDelegate)
+                parameters.Add(p => p.OnClose, onClose);
+        });
     }
 
     private static EffectiveConfigSaveResult SaveFailure(

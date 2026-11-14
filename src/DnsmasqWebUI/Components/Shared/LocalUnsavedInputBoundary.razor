@@ -13,6 +13,12 @@
     /// <summary>Changing this value explicitly discards/reset local form input.</summary>
     [Parameter] public int ResetKey { get; set; }
 
+    /// <summary>
+    /// True while this boundary has observed local child input that has not been explicitly reset.
+    /// Read this through a component reference; it does not inspect other editors' registrations.
+    /// </summary>
+    public bool HasUnsavedInput { get; private set; }
+
     private ILocalUnsavedWorkRegistration? _registration;
     private int _seenResetKey;
 
@@ -21,7 +27,10 @@
     protected override void OnParametersSet()
     {
         if (!Active || _seenResetKey != ResetKey)
+        {
             _registration?.SetDirty(false);
+            HasUnsavedInput = false;
+        }
         _seenResetKey = ResetKey;
     }
 
@@ -29,6 +38,7 @@
     {
         // The child component may set Active during the same bubbling event.
         // Treat the actual input as authoritative so the first keystroke is not lost.
+        HasUnsavedInput = true;
         _registration?.SetDirty(true);
     }
 

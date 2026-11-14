@@ -71,7 +71,7 @@ else if (_status != null)
             <div class="alert alert-danger py-2 mb-3">@_recordsError</div>
         }
         <div class="app-page-controls-bar d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2"
-             @onkeydown="OnToolbarKeyDown">
+             @onkeydown="OnToolbarKeyDownAsync">
             <div class="app-page-toolbar-fields flex-grow-1">
                 <label class="visually-hidden" for="dns-records-search">Search DNS records</label>
                 <input id="dns-records-search"
@@ -131,12 +131,12 @@ else if (_status != null)
             }
         </div>
 
-        <AdvancedRecordSelector OnAddCommon="OpenAddCommon" OnAddAdvanced="OpenAddAdvanced" />
+        <AdvancedRecordSelector OnAddCommon="OpenAddCommonAsync" OnAddAdvanced="OpenAddAdvancedAsync" />
 
         @if (EditorOpen)
         {
-            <LocalUnsavedInputBoundary Active="EditorOpen">
-            <div class="dns-record-editor-panel border rounded p-3 mb-3 bg-light">
+            <LocalUnsavedInputBoundary @ref="_unsavedInputBoundary" Active="EditorOpen" ResetKey="_editorResetKey">
+            <div @key="_editorResetKey" class="dns-record-editor-panel border rounded p-3 mb-3 bg-light">
                 @if (_addCommonFamily == DnsRecordFamily.Cname || (_editExisting?.Family == DnsRecordFamily.Cname))
                 {
                     <CnameRecordEditor Existing="@(_editExisting?.Family == DnsRecordFamily.Cname ? _editExisting : null)" OnSave="OnEditorSaveAsync" OnCancel="CloseEditor" />
@@ -178,7 +178,7 @@ else if (_status != null)
             <DnsRecordsTable TableId="dns-common-table"
                              TableCaption="Common DNS record lines for scanning and editing"
                              Rows="@CommonRows"
-                             OnEditRow="HandleEditRow"
+                             OnEditRow="HandleEditRowAsync"
                              OnDeleteRow="HandleDeleteRowAsync" />
         }
 
@@ -189,7 +189,7 @@ else if (_status != null)
             <DnsRecordsTable TableId="dns-advanced-table"
                              TableCaption="Advanced DNS record lines for scanning and editing"
                              Rows="@AdvancedRows"
-                             OnEditRow="HandleEditRow"
+                             OnEditRow="HandleEditRowAsync"
                              OnDeleteRow="HandleDeleteRowAsync" />
         }
 
@@ -238,10 +238,15 @@ else if (_status != null)
     private DnsRecordFamily? _addCommonFamily;
     private string? _addAdvancedOption;
     private string? _recordsError;
+    private LocalUnsavedInputBoundary? _unsavedInputBoundary;
+    private int _editorResetKey;
+    private int _editorRevision;
 
     private DnsRecordsFileFilterBuilder FileFilterBuilder => new(_allRows, _status?.ManagedFilePath);
 
     private bool EditorOpen => _editExisting != null || _addCommonFamily != null || _addAdvancedOption != null;
+
+    private bool HasUnsavedEditorInput => EditorOpen && _unsavedInputBoundary?.HasUnsavedInput == true;
 
     private IReadOnlyList<DnsRecordRow> VisibleRows =>
         DnsRecordsProjection.FilterRows(_allRows, _query with { SourcePathFilter = string.IsNullOrWhiteSpace(_sourceFileFilter) ? null : _sourceFileFilter.Trim() });
@@ -286,49 +291,88 @@ else if (_status != null)
 
     private void OnSourceFileFilterChangedAfterBind() => StateHasChanged();
 
-    private void SetUiFamily(DnsRecordsUiFamily f)
-    {
+    private void SetUiFamily(DnsRecordsUiFamily f) =>
         _query = _query with { UiFamily = f };
-        CloseEditor();
-    }
 
-    private void OpenAddCommon(DnsRecordFamily family)
+    private async Task OpenAddCommonAsync(DnsRecordFamily family)
     {
+        var revision = BeginEditorMutation();
+        if (!await ConfirmDiscardAsync("open another record editor") || !IsCurrentEditorMutation(revision))
+            return;
+
         PageEditor.EnsureEditMode();
         _recordsError = null;
+        ResetEditorState();
         _addCommonFamily = family;
-        _addAdvancedOption = null;
-        _editExisting = null;
     }
 
-    private void OpenAddAdvanced(string optionName)
+    private async Task OpenAddAdvancedAsync(string optionName)
     {
+        var revision = BeginEditorMutation();
+        if (!await ConfirmDiscardAsync("open another record editor") || !IsCurrentEditorMutation(revision))
+            return;
+
         PageEditor.EnsureEditMode();
         _recordsError = null;
+        ResetEditorState();
         _addAdvancedOption = optionName;
-        _addCommonFamily = null;
-        _editExisting = null;
     }
 
-    private void OpenEdit(DnsRecordRow row)
+    private async Task OpenEditAsync(DnsRecordRow row)
     {
         if (!row.IsEditable)
             return;
+        var revision = BeginEditorMutation();
+        if (!await ConfirmDiscardAsync("edit another DNS record") || !IsCurrentEditorMutation(revision))
+            return;
+
         PageEditor.EnsureEditMode();
         _recordsError = null;
+        ResetEditorState();
         _editExisting = row;
-        _addCommonFamily = null;
-        _addAdvancedOption = null;
     }
 
     private void CloseEditor()
     {
+        _editorRevision++;
+        _editorResetKey++;
         _editExisting = null;
         _addCommonFamily = null;
         _addAdvancedOption = null;
     }
 
-    private void HandleEditRow(DnsRecordRow row) => OpenEdit(row);
+    private void ResetEditorState()
+    {
+        _editorResetKey++;
+        _editExisting = null;
+        _addCommonFamily = null;
+        _addAdvancedOption = null;
+    }
+
+    private int BeginEditorMutation() => ++_editorRevision;
+
+    private bool IsCurrentEditorMutation(int revision) =>
+        !_disposed && revision == _editorRevision;
+
+    private async Task<bool> ConfirmDiscardAsync(string action)
+    {
+        if (!HasUnsavedEditorInput)
+            return true;
+
+        try
+        {
+            return await JSRuntime.InvokeAsync<bool>(
+                "confirm",
+                $"Discard the unfinished DNS record input and {action}?");
+        }
+        catch (JSDisconnectedException) { return false; }
+        catch (OperationCanceledException) { return false; }
+        catch (ObjectDisposedException) { return false; }
+        catch (JSException) { return false; }
+        catch (InvalidOperationException) { return false; }
+    }
+
+    private Task HandleEditRowAsync(DnsRecordRow row) => OpenEditAsync(row);
 
     private Task HandleDeleteRowAsync(DnsRecordRow row) => DeleteRowAsync(row);
 
@@ -336,6 +380,7 @@ else if (_status != null)
     {
         if (_status == null)
             return;
+        BeginEditorMutation();
         _recordsError = null;
         var codec = DnsRecordCodecs.Get(result.Row.OptionName);
         var serialized = codec.Serialize(result.Row);
@@ -370,6 +415,14 @@ else if (_status != null)
     {
         if (_status == null || !row.IsEditable)
             return;
+
+        var revision = BeginEditorMutation();
+        var editsRow = IsEditedRow(row);
+        if (editsRow && !await ConfirmDiscardAsync("delete the record being edited"))
+            return;
+        if (!IsCurrentEditorMutation(revision))
+            return;
+
         _recordsError = null;
         var field = PageEditor.Field(EffectiveConfigSections.SectionDnsRecords, row.OptionName);
         var list = PageEditor.GetEffectiveMultiValues(_status, field).ToList();
@@ -387,9 +440,16 @@ else if (_status != null)
         }
 
         PageEditor.ReplaceMultiValues(_status, field, list);
-        CloseEditor();
+        if (editsRow)
+            CloseEditor();
         await RefreshStatusAsync();
     }
+
+    private bool IsEditedRow(DnsRecordRow row) =>
+        _editExisting != null
+        && string.Equals(_editExisting.OptionName, row.OptionName, StringComparison.Ordinal)
+        && string.Equals(_editExisting.OccurrenceId, row.OccurrenceId, StringComparison.Ordinal)
+        && string.Equals(_editExisting.RawValue, row.RawValue, StringComparison.Ordinal);
 
     private bool TryLocateOccurrenceIndex(string optionName, IReadOnlyList<string> currentValues, string occurrenceId, out int index)
     {
@@ -506,9 +566,12 @@ else if (_status != null)
         }
     }
 
-    private void OnToolbarKeyDown(KeyboardEventArgs e)
+    private async Task OnToolbarKeyDownAsync(KeyboardEventArgs e)
     {
-        if (e.Key != "Escape")
+        if (e.Key != "Escape" || !EditorOpen)
+            return;
+        var revision = BeginEditorMutation();
+        if (!await ConfirmDiscardAsync("close the record editor") || !IsCurrentEditorMutation(revision))
             return;
         CloseEditor();
     }

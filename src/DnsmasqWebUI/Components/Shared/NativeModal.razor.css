@@ -1,0 +1,69 @@
+/* Native <dialog> shell for managed modals. The surface owns scrolling so the
+   header stays visible and the footer remains reachable at narrow viewports. */
+.native-modal-dialog {
+    width: min(36rem, calc(100vw - 1rem));
+    max-width: calc(100vw - 1rem);
+    max-height: calc(100dvh - 1rem);
+    padding: 0;
+    border: none;
+    border-radius: 0.5rem;
+    background: transparent;
+    color: inherit;
+    box-shadow: 0 0.5rem 1rem rgba(0, 0, 0, 0.15);
+}
+
+.native-modal-dialog::backdrop {
+    background: rgba(0, 0, 0, 0.5);
+}
+
+.native-modal-surface {
+    /* Bootstrap modal spacing variables normally come from the .modal wrapper,
+       which a native top-layer dialog replaces. Restore only the variables used
+       by the shared .modal-header/.modal-body/.modal-footer markup. */
+    --bs-modal-padding: 1rem;
+    --bs-modal-header-padding-x: 1rem;
+    --bs-modal-header-padding-y: 1rem;
+    --bs-modal-header-padding: 1rem 1rem;
+    --bs-modal-header-border-color: var(--bs-border-color);
+    --bs-modal-header-border-width: var(--bs-border-width);
+    --bs-modal-title-line-height: 1.5;
+    --bs-modal-footer-gap: 0.5rem;
+    --bs-modal-footer-bg: transparent;
+    --bs-modal-footer-border-color: var(--bs-border-color);
+    --bs-modal-footer-border-width: var(--bs-border-width);
+    --bs-modal-inner-border-radius: calc(var(--bs-border-radius-lg) - var(--bs-border-width));
+
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100dvh - 1rem);
+    overflow: hidden;
+    background: var(--bs-modal-bg, var(--bs-body-bg, #fff));
+    border-radius: inherit;
+}
+
+.native-modal-surface ::deep .modal-body {
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+.native-modal-surface ::deep .modal-footer {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+@media (max-width: 22rem) {
+    .native-modal-dialog {
+        width: calc(100vw - 0.5rem);
+        max-width: calc(100vw - 0.5rem);
+        max-height: calc(100dvh - 0.5rem);
+    }
+
+    .native-modal-surface {
+        max-height: calc(100dvh - 0.5rem);
+    }
+
+    .native-modal-surface ::deep .modal-footer > * {
+        flex: 1 1 auto;
+    }
+}

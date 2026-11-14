@@ -3,11 +3,11 @@
 @using DnsmasqWebUI.Models.Dnsmasq.EffectiveConfig
 @using DnsmasqWebUI.Infrastructure.Services.EffectiveConfig.Abstractions
 
-<div class="modal fade show" style="display: block;" tabindex="-1" role="dialog" aria-labelledby="ec-save-modal-title" aria-modal="true">
-    <div class="modal-dialog modal-dialog-scrollable" role="document">
-        <div class="modal-content">
+<NativeModal TitleId="ec-save-modal-title"
+             CanDismiss="@AllowClose"
+             OnDismissRequested="Close">
             <div class="modal-header">
-                <h5 class="modal-title" id="ec-save-modal-title">Save effective config changes</h5>
+                <h5 class="modal-title" id="ec-save-modal-title" tabindex="-1" data-modal-initial-focus="true">Save effective config changes</h5>
                 <button type="button" class="btn-close" @onclick="Close" aria-label="Close" disabled="@(SaveState == EffectiveConfigSaveFlow.SaveUiState.Saving || SaveState == EffectiveConfigSaveFlow.SaveUiState.RestoreInProgress)"></button>
             </div>
             <div class="modal-body ec-save-modal-body">
@@ -331,13 +331,10 @@
                 else if (SaveState != EffectiveConfigSaveFlow.SaveUiState.Saving && SaveState != EffectiveConfigSaveFlow.SaveUiState.RestoreInProgress)
                 {
                     <button type="button" class="btn btn-secondary" @onclick="Close"><i class="bi bi-x me-1" aria-hidden="true"></i>Cancel</button>
-                    <button type="button" class="btn btn-primary" @onclick="Save" disabled="@(PendingChanges.Count == 0 || HasBlockingValidationErrors || RecoveryWarning != null)"><i class="bi bi-floppy-fill me-1" aria-hidden="true"></i>Save</button>
+                    <button type="button" class="btn btn-primary" data-modal-primary="true" @onclick="Save" disabled="@(PendingChanges.Count == 0 || HasBlockingValidationErrors || RecoveryWarning != null)"><i class="bi bi-floppy-fill me-1" aria-hidden="true"></i>Save</button>
                 }
             </div>
-        </div>
-    </div>
-    <div class="modal-backdrop fade show" style="display: block;" @onclick="OnBackdropClick"></div>
-</div>
+</NativeModal>
 
 @code {
     [Parameter] public IReadOnlyList<PendingDnsmasqChange> PendingChanges { get; set; } = null!;
@@ -531,12 +528,6 @@
     {
         Session.Draft.RevertManagedHostsDraft();
         await OnReverted.InvokeAsync();
-    }
-
-    private async Task OnBackdropClick()
-    {
-        if (!AllowClose) return;
-        await Close();
     }
 
     private async Task Close()

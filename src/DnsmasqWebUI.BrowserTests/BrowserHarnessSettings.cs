@@ -22,6 +22,24 @@ public sealed record BrowserHarnessSettings(
     string? ExpectedPathBase,
     TimeSpan Timeout)
 {
+    /// <summary>
+    /// Optional Playwright Chromium channel. It is intentionally an init-only property rather
+    /// than a positional constructor parameter so the existing settings shape stays stable.
+    /// </summary>
+    public string? BrowserChannel { get; init; }
+
+    /// <summary>
+    /// Optional isolated-fixture control for deterministically holding the restart helper while
+    /// the browser observes the busy save state. The command receives one quoted {action}.
+    /// </summary>
+    public string? HoldApplyCommand { get; init; }
+
+    /// <summary>
+    /// Optional isolated-fixture control for appending and removing one uniquely owned lease row
+    /// so a browser scenario can observe the real server-side lease poll without fixed sleeps.
+    /// </summary>
+    public string? LeasePollCommand { get; init; }
+
     public static BrowserHarnessSettings FromEnvironment()
     {
         var enabled = IsEnabledForCurrentProcess();
@@ -94,7 +112,12 @@ public sealed record BrowserHarnessSettings(
             Optional("DNSMASQ_WEBUI_BROWSER_CONFIG_APPLY_COMMAND"),
             Optional("DNSMASQ_WEBUI_BROWSER_LOG_COMMAND"),
             NormalizePathBase(Optional("DNSMASQ_WEBUI_BROWSER_EXPECTED_PATH_BASE")),
-            TimeSpan.FromSeconds(PositiveSeconds("DNSMASQ_WEBUI_BROWSER_TIMEOUT_SECONDS", 30)));
+            TimeSpan.FromSeconds(PositiveSeconds("DNSMASQ_WEBUI_BROWSER_TIMEOUT_SECONDS", 30)))
+        {
+            BrowserChannel = Optional("DNSMASQ_WEBUI_BROWSER_CHANNEL"),
+            HoldApplyCommand = Optional("DNSMASQ_WEBUI_BROWSER_HOLD_APPLY_COMMAND"),
+            LeasePollCommand = Optional("DNSMASQ_WEBUI_BROWSER_LEASE_POLL_COMMAND")
+        };
     }
 
     private static string? Optional(string name)

@@ -1,0 +1,180 @@
+@namespace DnsmasqWebUI.Components.Shared
+@using Microsoft.Extensions.Logging
+@implements IAsyncDisposable
+@inject IJSRuntime JSRuntime
+@inject ILogger<NativeModal> Logger
+
+<dialog @ref="_dialogRef"
+        class="native-modal-dialog"
+        aria-labelledby="@TitleId"
+        aria-modal="true"
+        tabindex="-1">
+    <div class="native-modal-surface">
+        @ChildContent
+    </div>
+</dialog>
+
+@code {
+    private const string DialogModulePath = "./js/dialog.js";
+
+    private ElementReference _dialogRef;
+    private IJSObjectReference? _module;
+    private DotNetObjectReference<NativeModal>? _dotNetRef;
+    private Task? _initializationTask;
+    private bool _dismissPending;
+    private bool _disposed;
+
+    [Parameter, EditorRequired] public string TitleId { get; set; } = string.Empty;
+    [Parameter] public bool CanDismiss { get; set; } = true;
+    [Parameter] public EventCallback OnDismissRequested { get; set; }
+    [Parameter] public RenderFragment ChildContent { get; set; } = default!;
+
+    protected override Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (_disposed)
+            return Task.CompletedTask;
+
+        // A parent rerender can enter OnAfterRenderAsync again while the module
+        // import or initial show is still awaiting. One shared task prevents a
+        // second import, duplicate listeners and an orphaned DotNetObjectReference.
+        _initializationTask ??= InitializeAsync();
+        return _initializationTask;
+    }
+
+    private async Task InitializeAsync()
+    {
+        try
+        {
+            if (_disposed)
+                return;
+
+            var module = await ImportDialogModuleAsync();
+            if (module is null)
+                return;
+
+            if (_disposed)
+            {
+                await module.DisposeAsyncSafe();
+                return;
+            }
+
+            _module = module;
+            _dotNetRef = DotNetObjectReference.Create(this);
+
+            await InvokeDialogAsync("initManagedDialog", _dialogRef, _dotNetRef);
+            if (_disposed)
+                return;
+
+            await InvokeDialogAsync("showManagedDialog", _dialogRef);
+        }
+        catch
+        {
+            // Do not cache a failed initialization; a later render may recover.
+            _initializationTask = null;
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Called from the managed dialog's Escape, backdrop and cancel paths. The parent's current
+    /// parameter value and its own close guard remain authoritative; a request that is still
+    /// pending cannot produce a duplicate close callback.
+    /// </summary>
+    [JSInvokable]
+    public async Task OnDismissRequestedAsync()
+    {
+        if (_disposed || !CanDismiss || _dismissPending)
+            return;
+
+        _dismissPending = true;
+        try
+        {
+            await OnDismissRequested.InvokeAsync();
+        }
+        finally
+        {
+            _dismissPending = false;
+        }
+    }
+
+    private async Task<IJSObjectReference?> ImportDialogModuleAsync()
+    {
+        try
+        {
+            return await JSRuntime.InvokeAsync<IJSObjectReference>("import", DialogModulePath);
+        }
+        catch (JSDisconnectedException)
+        {
+            // The circuit is gone; the native dialog cannot be presented or trapped.
+            return null;
+        }
+        catch (TaskCanceledException) when (_disposed)
+        {
+            return null;
+        }
+        catch (ObjectDisposedException) when (_disposed)
+        {
+            return null;
+        }
+    }
+
+    private async Task InvokeDialogAsync(string identifier, params object?[] args)
+    {
+        if (_module is null)
+            return;
+
+        try
+        {
+            await _module.InvokeVoidAsync(identifier, args);
+        }
+        catch (JSDisconnectedException)
+        {
+            // Presentation cannot continue once the circuit is gone.
+        }
+        catch (TaskCanceledException) when (_disposed)
+        {
+        }
+        catch (ObjectDisposedException) when (_disposed)
+        {
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        var module = _module;
+        var dotNetRef = _dotNetRef;
+        _module = null;
+        _dotNetRef = null;
+
+        if (module is not null)
+        {
+            // Listener and trap teardown must complete before the DotNetObjectReference
+            // they can invoke is disposed. The module itself is released last.
+            await DisposeDialogAsync(module);
+            dotNetRef?.Dispose();
+            await module.DisposeAsyncSafe();
+            return;
+        }
+
+        dotNetRef?.Dispose();
+    }
+
+    private async ValueTask DisposeDialogAsync(IJSObjectReference module)
+    {
+        try
+        {
+            await module.InvokeVoidAsync("disposeManagedDialog", _dialogRef);
+        }
+        catch (JSDisconnectedException) { }
+        catch (TaskCanceledException) { }
+        catch (ObjectDisposedException) { }
+        catch (JSException ex)
+        {
+            Logger.LogWarning(ex, "Managed dialog cleanup failed; the dialog may need a page reload.");
+        }
+    }
+}

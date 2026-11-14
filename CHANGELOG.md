@@ -2,6 +2,11 @@
 
 ## 0.0.11 — unreleased
 
+- Preserve DHCP editor identity and unfinished MAC/lease input through typing, lease polling and row removal; associate DHCP controls with their labels.
+- Validate structured host-record IPv4/IPv6 fields before staging, while retaining valid raw multi-owner syntax.
+- Preserve unfinished DNS record editors when filtering categories and confirm editor replacement before discarding local input.
+- Use a native Save dialog with contained keyboard focus, guarded Escape dismissal and focus restoration.
+- Add installed-Google-Chrome acceptance for browser editor and keyboard regressions, recording the actual browser used.
 - Harden managed dnsmasq writes with atomic replacement, metadata preservation, snapshots, and rollback.
 - Serialize save, startup, restore, reload, and restart operations across request scopes.
 - Terminate timed-out or cancelled command process groups and report incomplete cleanup.

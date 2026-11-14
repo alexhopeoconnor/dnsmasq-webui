@@ -30,6 +30,14 @@ Chromium by invoking the generated Playwright assembly through `dotnet exec`, an
 `--skip-browser-install` only when Chromium is already installed for Playwright.
 It requires Docker, curl, jq, awk, sed, and the pinned .NET SDK.
 
+To use an installed Chrome channel instead of the bundled Chromium, name it
+explicitly. The channel has no fallback; if it is unavailable the run fails, and
+`browser.json` records both the requested channel and the actual browser version:
+
+```sh
+DNSMASQ_WEBUI_BROWSER_CHANNEL=chrome ./scripts/run-browser-tests.sh --skip-browser-install --dnsmasq-version 2.93 --app-umask 0077
+```
+
 For a focused development check, set `DNSMASQ_WEBUI_BROWSER_TEST_FILTER` to a
 `dotnet test` filter. It is intersected with each route's supported scenarios;
 such a run does not establish full browser acceptance.
@@ -46,7 +54,9 @@ provides them. It runs these targets against the same disposable DNS
 fixture:
 
 - Direct loopback application URL at `/`.
-- A focused authenticated Nginx root-route check for settings, live logs, and downloads.
+- The authenticated Nginx root route runs every non-proxy workflow (settings,
+  live logs, downloads, rollback/conflict, and all repair scenarios), excluding
+  only the proxy-fault Retry and `/dns` path-base checks.
 - Authenticated Nginx proxy at `/dns/`, after recreating only the disposable app
   with `Application__PathBase=/dns`. The proxy strips `/dns` before forwarding,
   while the application emits `/dns` URLs for assets, navigation, downloads, and
@@ -109,6 +119,9 @@ are useful for a bespoke disposable fixture or for narrowing an investigation:
 | `DNSMASQ_WEBUI_BROWSER_CONFIG_APPLY_COMMAND` | Independent post-save/restart probe. |
 | `DNSMASQ_WEBUI_BROWSER_LOG_COMMAND` | Captures fixture logs beside failure artifacts. |
 | `DNSMASQ_WEBUI_BROWSER_FAULT_COMMAND` | Arms a deterministic one-shot server-side failure for Retry coverage. |
+| `DNSMASQ_WEBUI_BROWSER_CHANNEL` | Optional Playwright Chromium channel such as `chrome`. An unavailable explicit channel fails the run; there is no fallback. |
+| `DNSMASQ_WEBUI_BROWSER_HOLD_APPLY_COMMAND` | Isolated helper command with an `{action}` placeholder; holds the disposable restart helper for deterministic busy-save evidence. |
+| `DNSMASQ_WEBUI_BROWSER_LEASE_POLL_COMMAND` | Isolated helper command with `{action}`, `{name}`, and `{address}`; appends/removes one owned lease row for observable polling evidence. |
 | `DNSMASQ_WEBUI_BROWSER_TIMEOUT_SECONDS` | Browser/control-command timeout, default `30`. |
 
 When explicitly enabled, an unavailable browser or target is a failure—not a
@@ -117,7 +130,29 @@ quiet skip—so a broken CI fixture cannot look green.
 ## Failure artifacts
 
 The runner writes its smoke/proxy logs, TRX files, Compose status, and managed
-file metadata beneath `artifacts/browser/`. Failed browser scenarios add a
-Playwright trace, screenshot, HTML, console output, URL, JSON metadata, and
-the scoped harness log command output. The CI browser job uploads this entire
-directory even when the test fails.
+file metadata beneath `artifacts/browser/`. Every browser scenario records its
+actual browser version and requested channel in `browser.json`; a failed
+scenario also adds a Playwright trace, screenshot, HTML, console output, URL,
+JSON metadata, and the scoped harness log command output. The CI browser job
+uploads this entire directory even when the test fails.
+
+The repair regressions additionally require a real keyboard for the DHCP lease
+and MAC fields on desktop and narrow layouts, stable row/input DOM identity
+across a rendered lease poll and duplicate deletion, read-only external DHCP
+rows, structured `host-record` family validation and dual-stack A/AAAA save,
+reopen and removal, DNS record replacement confirmations, and a mounted editor
+while category chips filter tables. Save-dialog coverage includes Tab/Shift+Tab
+containment, Escape/focus restoration, narrow footer/scroll reachability,
+repeated open/close, delayed module import during navigation, and a real busy
+save that cannot be dismissed until the held restart helper is released.
+Associated labels are required for the DHCP option/TFTP controls (`Preset`,
+`tftp-root`, `Append dhcp-boot`, `Append pxe-service`,
+`Append dhcp-option-pxe`).
+
+The isolated lease fixture appends one uniquely named lease to the configured
+`/data` lease file and removes only that row in a finally block; it never
+replaces client leases or relies on a browser `/api/leases` request. The
+hold-apply fixture replaces only the disposable container's restart helper,
+validates Compose/project/mount ownership, and restores the original helper
+after releasing any observed wrapper. Neither helper touches the host service
+or the repository restart script.
